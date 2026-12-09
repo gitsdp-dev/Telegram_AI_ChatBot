@@ -127,8 +127,23 @@ async def health_check() -> dict[str, str]:
             "db": "postgres" if rt.db.is_postgres else "sqlite",
         }
     except Exception as exc:
-        logger.error("Health check failed: %s", redact_secrets(str(exc)))
-        raise HTTPException(status_code=500, detail="Health check failed") from exc
+        raw_secrets = [
+            v
+            for v in (
+                os.getenv("TELEGRAM_BOT_TOKEN", ""),
+                os.getenv("GEMINI_API_KEY", ""),
+                os.getenv("DATABASE_URL", ""),
+                os.getenv("WEBHOOK_SECRET", ""),
+            )
+            if v
+        ]
+        safe_msg = redact_secrets(str(exc), raw_secrets)
+        print(f"[health_check] {type(exc).__name__}: {safe_msg}", flush=True)
+        logger.error("Health check failed (%s): %s", type(exc).__name__, safe_msg)
+        raise HTTPException(
+            status_code=500,
+            detail=f"Health check failed ({type(exc).__name__}: {safe_msg[:220]})",
+        ) from exc
 
 
 @app.post("/api/webhook")

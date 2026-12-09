@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import logging
+import os
 import time
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 import aiosqlite
 
@@ -207,15 +209,37 @@ class Database:
         self._conn: aiosqlite.Connection | None = None
         self._pool: Any = None
 
+    @staticmethod
+    def _prepare_pg_dsn_and_ssl(raw_url: str) -> tuple[str, str | None]:
+        """Strip unsupported pooler params (e.g. pgbouncer) and enforce SSL for Supabase."""
+        parsed = urlparse(raw_url)
+        query_items = parse_qsl(parsed.query, keep_blank_values=True)
+        ssl_mode = None
+        filtered: list[tuple[str, str]] = []
+        for k, v in query_items:
+            kl = k.lower()
+            if kl == "pgbouncer":
+                continue
+            if kl == "sslmode":
+                ssl_mode = v.lower()
+                continue
+            filtered.append((k, v))
+        clean_dsn = urlunparse(parsed._replace(query=urlencode(filtered)))
+        ssl_arg: str | None = None if ssl_mode == "disable" else "require"
+        return clean_dsn, ssl_arg
+
     async def connect(self) -> None:
         if self.is_postgres:
             import asyncpg
 
+            dsn, ssl_arg = self._prepare_pg_dsn_and_ssl(self.database_url)
             # statement_cache_size=0 is required for Supabase Transaction Pooler (Supavisor/PgBouncer)
             self._pool = await asyncpg.create_pool(
-                dsn=self.database_url,
-                min_size=1,
-                max_size=5,
+                dsn=dsn,
+                ssl=ssl_arg,
+                min_size=0,
+                max_size=3,
+                timeout=8.0,
                 command_timeout=15,
                 statement_cache_size=0,
             )
@@ -228,6 +252,11 @@ class Database:
                     except Exception:
                         pass
             return
+
+        if os.getenv("VERCEL"):
+            raise RuntimeError(
+                "DATABASE_URL (Supabase Postgres Transaction Pooler URI) is required on Vercel"
+            )
 
         if self.db_path != Path(":memory:"):
             self.db_path.parent.mkdir(parents=True, exist_ok=True)

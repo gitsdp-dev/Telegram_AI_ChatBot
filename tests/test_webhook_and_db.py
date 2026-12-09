@@ -16,6 +16,12 @@ def test_postgres_placeholder_conversion() -> None:
     sql = "SELECT * FROM users WHERE user_id = ? AND mode = ?"
     assert Database._to_pg(sql) == "SELECT * FROM users WHERE user_id = $1 AND mode = $2"
 
+    dsn, ssl_arg = Database._prepare_pg_dsn_and_ssl(
+        "postgresql://postgres.abc:secret@aws-0-ap-south-1.pooler.supabase.com:6543/postgres?pgbouncer=true"
+    )
+    assert "pgbouncer" not in dsn
+    assert ssl_arg == "require"
+
 
 @pytest.mark.asyncio
 async def test_update_id_deduplication_and_ping(tmp_path: Path) -> None:

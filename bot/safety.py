@@ -11,10 +11,11 @@ from typing import Iterable
 _GOOGLE_KEY_RE = re.compile(r"AIza[0-9A-Za-z\-_]{20,}")
 _TG_TOKEN_RE = re.compile(r"\b\d{7,12}:[A-Za-z0-9_-]{25,}\b")
 _URL_KEY_PARAM_RE = re.compile(r"([?&](?:key|api_key|token|access_token)=)([^&\s]+)", re.IGNORECASE)
+_DB_URI_RE = re.compile(r"postgres(?:ql)?://[^\s\"'<>]+", re.IGNORECASE)
 
 
 def redact_secrets(text: str, extra_secrets: Iterable[str] = ()) -> str:
-    """Scrub API keys, Telegram bot tokens, and URL key parameters from any text."""
+    """Scrub API keys, Telegram bot tokens, DB URIs, and URL key parameters from any text."""
     if not text:
         return text
     cleaned = text
@@ -24,6 +25,7 @@ def redact_secrets(text: str, extra_secrets: Iterable[str] = ()) -> str:
     cleaned = _GOOGLE_KEY_RE.sub("[REDACTED_API_KEY]", cleaned)
     cleaned = _TG_TOKEN_RE.sub("[REDACTED_BOT_TOKEN]", cleaned)
     cleaned = _URL_KEY_PARAM_RE.sub(r"\1[REDACTED]", cleaned)
+    cleaned = _DB_URI_RE.sub("[REDACTED_DB_URL]", cleaned)
     return cleaned
 
 
