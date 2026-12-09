@@ -1,0 +1,194 @@
+# ==============================================================================
+# CodeCrafters_org's Side Companion — Configuration (FREE TIER ONLY)
+# ==============================================================================
+# Verify your project's live Free Tier limits in Google AI Studio:
+#   https://aistudio.google.com/rate-limit
+# Model catalog & deprecations:
+#   https://ai.google.dev/gemini-api/docs/models
+#   https://ai.google.dev/gemini-api/docs/rate-limits
+#
+# No model names or limits are hardcoded in Python — edit them here freely.
+# ==============================================================================
+
+bot:
+  brand_name: "CodeCrafters_org's Side Companion"
+  owner_display_name: "Souradipta"
+  intro_message: "Hi, I am CodeCrafters_org's Side Companion and an AI Chat Companion which can solve any of your problems. Just ask me your question here."
+  default_mode: "balanced"   # balanced | concise | detailed | coder | tutor
+  stream_edit_interval_sec: 1.5
+  stream_min_delta_chars: 140
+  max_telegram_message_chars: 4096
+  code_file_threshold_chars: 3500
+  handle_channel_posts: true
+  handle_channel_comments: true
+
+zero_cost:
+  # When true, the bot refuses to call any model not marked `free_tier: true`
+  # and refuses any model in `paid_only_blocklist`.
+  strict_free_tier: true
+  paid_only_blocklist:
+    - "gemini-4-carbon"
+    - "gemini-4-argon"
+    - "gemini-4-neon"
+    - "gemini-3.1-pro"
+    - "gemini-nano-banana"
+    - "gemini-3-pro-image"
+    - "gemini-3.1-flash-lite-image"
+    - "imagen"
+    - "veo"
+    - "lyria"
+  # Stop sending to a model once usage reaches 85% of RPM, TPM, or RPD
+  safety_threshold: 0.85
+  # Google resets daily Gemini RPD quotas at midnight Pacific Time
+  reset_timezone: "America/Los_Angeles"
+  # At most 2 exponential-backoff retries on HTTP 429 before falling back
+  max_429_retries: 2
+  backoff_base_sec: 1.5
+  backoff_max_sec: 8.0
+  limit_reached_message: "I'm at my limit for now, please try again in a bit."
+
+fair_use:
+  # Per-user limits to protect the shared free quota (owner is exempt)
+  messages_per_hour: 20
+  messages_per_day: 80
+  exempt_owner: true
+
+features:
+  image_generation:
+    # Gemini API image generation models currently require a paid billing tier.
+    # Keep disabled unless Google offers a free-tier image model in your region.
+    enabled: false
+    disabled_message: "Image generation isn't available right now because this bot runs strictly on the Gemini API free tier (API image generation models require a paid billing tier). Ask me anything else — text, code, math, documents, audio, or video!"
+  llm_routing_fallback: false
+  prompt_cache_ttl_sec: 600
+  math_png_rendering: true
+  max_math_images_per_reply: 4
+
+memory:
+  max_turns: 12
+  summarize_after_turns: 16
+  summary_max_tokens: 250
+
+media:
+  telegram_max_download_bytes: 20971520   # 20 MB Telegram Bot API download cap
+  inline_max_bytes: 4194304             # <= 4 MB inline; larger uses Gemini File API
+  max_zip_files: 25
+  max_zip_uncompressed_bytes: 10485760  # 10 MB uncompressed safety cap
+  max_extracted_text_chars: 40000
+  pending_media_ttl_sec: 900            # 15 minutes for inline button follow-ups
+
+# ------------------------------------------------------------------------------
+# Free-Tier Models & Conservative Quota Budgets
+# ------------------------------------------------------------------------------
+# Google AI Studio free-tier limits vary by account/model and are shown live at:
+# https://aistudio.google.com/rate-limit
+# Update rpm / tpm / rpd below to match your project's dashboard if needed.
+models:
+  gemini-3.5-flash-lite:
+    free_tier: true
+    rpm: 15
+    tpm: 250000
+    rpd: 500
+    max_output_tokens: 4096
+    supports_vision: true
+    supports_audio_video: true
+    supports_system_instruction: true
+    supports_thinking: false
+
+  gemini-3.1-flash-lite:
+    free_tier: true
+    rpm: 15
+    tpm: 250000
+    rpd: 500
+    max_output_tokens: 4096
+    supports_vision: true
+    supports_audio_video: true
+    supports_system_instruction: true
+    supports_thinking: false
+
+  gemini-3.6-flash:
+    free_tier: true
+    rpm: 10
+    tpm: 250000
+    rpd: 250
+    max_output_tokens: 8192
+    supports_vision: true
+    supports_audio_video: true
+    supports_system_instruction: true
+    supports_thinking: true
+    thinking_level: "low"
+
+  gemini-3.8-flash:
+    free_tier: true
+    rpm: 5
+    tpm: 250000
+    rpd: 100
+    max_output_tokens: 8192
+    supports_vision: true
+    supports_audio_video: true
+    supports_system_instruction: true
+    supports_thinking: true
+    thinking_level: "medium"
+
+  gemini-4-hydrogen:
+    free_tier: true
+    rpm: 5
+    tpm: 250000
+    rpd: 50
+    max_output_tokens: 8192
+    supports_vision: true
+    supports_audio_video: true
+    supports_system_instruction: true
+    supports_thinking: true
+    thinking_level: "high"
+
+  gemma-4-26b-a4b-it:
+    free_tier: true
+    rpm: 15
+    tpm: 250000
+    rpd: 1000
+    max_output_tokens: 4096
+    supports_vision: false
+    supports_audio_video: false
+    supports_system_instruction: false
+    supports_thinking: false
+
+  gemma-4-31b-it:
+    free_tier: true
+    rpm: 15
+    tpm: 250000
+    rpd: 1000
+    max_output_tokens: 4096
+    supports_vision: false
+    supports_audio_video: false
+    supports_system_instruction: false
+    supports_thinking: false
+
+# ------------------------------------------------------------------------------
+# Routing Tiers & Ordered Fallback Chains
+# ------------------------------------------------------------------------------
+routing_tiers:
+  light:
+    - "gemini-3.5-flash-lite"
+    - "gemini-3.1-flash-lite"
+    - "gemma-4-26b-a4b-it"
+    - "gemini-3.6-flash"
+
+  standard:
+    - "gemini-3.6-flash"
+    - "gemini-3.8-flash"
+    - "gemini-3.5-flash-lite"
+    - "gemma-4-31b-it"
+
+  reasoning:
+    - "gemini-4-hydrogen"
+    - "gemini-3.8-flash"
+    - "gemini-3.6-flash"
+    - "gemini-3.5-flash-lite"
+
+  multimodal_av:
+    - "gemini-3.6-flash"
+    - "gemini-3.8-flash"
+    - "gemini-4-hydrogen"
+
+  image_gen: []

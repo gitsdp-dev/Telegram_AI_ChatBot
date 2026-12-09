@@ -1,0 +1,169 @@
+"""Vercel FastAPI ASGI webhook & health entrypoint for CodeCrafters_org's Side Companion."""
+
+from __future__ import annotations
+
+import asyncio
+import hmac
+import logging
+import os
+from dataclasses import dataclass
+
+if os.getenv("VERCEL") or not os.access(os.path.expanduser("~"), os.W_OK):
+    os.environ.setdefault("MPLCONFIGDIR", "/tmp/matplotlib")
+
+from aiogram import Bot, Dispatcher
+from aiogram.client.default import DefaultBotProperties
+from aiogram.enums import ParseMode
+from aiogram.types import Update
+from fastapi import FastAPI, Header, HTTPException, Request
+
+from bot.config import AppConfig, load_config
+from bot.db import Database
+from bot.gemini_client import GeminiClient
+from bot.handlers import build_root_router
+from bot.handlers.common import BotDeps
+from bot.main import configure_logging
+from bot.memory import MemoryManager
+from bot.quota import QuotaGuard
+from bot.router import SmartRouter
+from bot.safety import redact_secrets
+
+logger = logging.getLogger(__name__)
+app = FastAPI(title="CodeCrafters_org Side Companion", docs_url=None, redoc_url=None)
+
+
+@dataclass
+class _Runtime:
+    loop: asyncio.AbstractEventLoop
+    config: AppConfig
+    db: Database
+    bot: Bot
+    dp: Dispatcher
+    deps: BotDeps
+
+
+_RUNTIME: _Runtime | None = None
+_INIT_LOCK: asyncio.Lock | None = None
+_LOCK_LOOP: asyncio.AbstractEventLoop | None = None
+
+
+async def _get_runtime() -> _Runtime:
+    global _RUNTIME, _INIT_LOCK, _LOCK_LOOP
+    loop = asyncio.get_running_loop()
+    if _RUNTIME is not None and _RUNTIME.loop is loop:
+        return _RUNTIME
+
+    if _INIT_LOCK is None or _LOCK_LOOP is not loop:
+        _INIT_LOCK = asyncio.Lock()
+        _LOCK_LOOP = loop
+
+    async with _INIT_LOCK:
+        if _RUNTIME is not None and _RUNTIME.loop is loop:
+            return _RUNTIME
+
+        # Clean up stale runtime if event loop changed
+        if _RUNTIME is not None:
+            try:
+                await _RUNTIME.bot.session.close()
+                await _RUNTIME.db.close()
+            except Exception:
+                pass
+            _RUNTIME = None
+
+        config = load_config("config.yaml", env_path=".env", require_secrets=True)
+        configure_logging(config)
+
+        db = Database(
+            db_path=config.secrets.database_path,
+            database_url=config.secrets.database_url,
+        )
+        await db.connect()
+
+        quota = QuotaGuard(db, config)
+        router = SmartRouter(config, db, quota)
+        gemini = GeminiClient(config, quota)
+        memory = MemoryManager(config, db, router, gemini)
+
+        bot = Bot(
+            token=config.secrets.telegram_bot_token,
+            default=DefaultBotProperties(parse_mode=ParseMode.HTML),
+        )
+        deps = BotDeps(
+            config=config,
+            db=db,
+            quota=quota,
+            router=router,
+            gemini=gemini,
+            memory=memory,
+            bot_username=config.secrets.bot_username,
+            bot_id=bot.id,
+            serverless_mode=True,
+        )
+
+        dp = Dispatcher()
+        dp["deps"] = deps
+        dp.include_router(build_root_router())
+
+        _RUNTIME = _Runtime(
+            loop=loop,
+            config=config,
+            db=db,
+            bot=bot,
+            dp=dp,
+            deps=deps,
+        )
+        return _RUNTIME
+
+
+@app.get("/")
+@app.get("/api/health")
+async def health_check() -> dict[str, str]:
+    """Liveness & Supabase keep-alive endpoint (pings Postgres/SQLite)."""
+    try:
+        rt = await _get_runtime()
+        ok = await rt.db.ping()
+        return {
+            "status": "ok" if ok else "degraded",
+            "db": "postgres" if rt.db.is_postgres else "sqlite",
+        }
+    except Exception as exc:
+        logger.error("Health check failed: %s", redact_secrets(str(exc)))
+        raise HTTPException(status_code=500, detail="Health check failed") from exc
+
+
+@app.post("/api/webhook")
+async def telegram_webhook(
+    request: Request,
+    x_telegram_bot_api_secret_token: str | None = Header(default=None),
+) -> dict[str, object]:
+    """Receive Telegram webhook updates, verify secret token, deduplicate, and dispatch."""
+    rt = await _get_runtime()
+    expected_secret = rt.config.secrets.webhook_secret
+    if expected_secret:
+        if not x_telegram_bot_api_secret_token or not hmac.compare_digest(
+            x_telegram_bot_api_secret_token, expected_secret
+        ):
+            raise HTTPException(status_code=403, detail="Invalid webhook secret")
+    elif os.getenv("VERCEL"):
+        raise HTTPException(
+            status_code=500,
+            detail="WEBHOOK_SECRET must be configured in Vercel environment variables",
+        )
+
+    payload = await request.json()
+    update = Update.model_validate(payload, context={"bot": rt.bot})
+
+    # Prevent duplicate replies when Telegram retries a slow webhook
+    claimed = await rt.db.try_claim_update_id(update.update_id)
+    if not claimed:
+        return {"ok": True, "duplicate": True}
+
+    try:
+        await rt.dp.feed_update(rt.bot, update)
+    except Exception as exc:
+        logger.exception(
+            "Webhook update %s failed: %s",
+            update.update_id,
+            redact_secrets(str(exc), rt.config.secrets.secret_values()),
+        )
+    return {"ok": True}

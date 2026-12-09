@@ -1,0 +1,719 @@
+"""Unified async persistence layer supporting both local SQLite and Supabase Postgres."""
+
+from __future__ import annotations
+
+import logging
+import time
+from pathlib import Path
+from typing import Any
+
+import aiosqlite
+
+logger = logging.getLogger(__name__)
+
+
+SQLITE_SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS users (
+    user_id INTEGER PRIMARY KEY,
+    username TEXT,
+    first_name TEXT,
+    intro_sent INTEGER NOT NULL DEFAULT 0,
+    mode TEXT NOT NULL DEFAULT 'balanced',
+    is_blocked INTEGER NOT NULL DEFAULT 0,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS chats (
+    chat_id INTEGER PRIMARY KEY,
+    chat_type TEXT NOT NULL,
+    title TEXT,
+    is_paused INTEGER NOT NULL DEFAULT 0,
+    summary TEXT NOT NULL DEFAULT '',
+    updated_at REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS turns (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    chat_id INTEGER NOT NULL,
+    user_id INTEGER,
+    role TEXT NOT NULL,
+    content TEXT NOT NULL,
+    created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_turns_chat_id ON turns(chat_id, id);
+
+CREATE TABLE IF NOT EXISTS model_minute_usage (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    model TEXT NOT NULL,
+    ts REAL NOT NULL,
+    tokens INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_model_minute ON model_minute_usage(model, ts);
+
+CREATE TABLE IF NOT EXISTS model_daily_usage (
+    model TEXT NOT NULL,
+    pt_date TEXT NOT NULL,
+    requests INTEGER NOT NULL DEFAULT 0,
+    tokens INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (model, pt_date)
+);
+
+CREATE TABLE IF NOT EXISTS user_usage (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL,
+    ts REAL NOT NULL,
+    pt_date TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_user_usage_ts ON user_usage(user_id, ts);
+CREATE INDEX IF NOT EXISTS idx_user_usage_date ON user_usage(user_id, pt_date);
+
+CREATE TABLE IF NOT EXISTS prompt_cache (
+    cache_key TEXT PRIMARY KEY,
+    model TEXT NOT NULL,
+    response_text TEXT NOT NULL,
+    created_at REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS pending_media (
+    token TEXT PRIMARY KEY,
+    chat_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL,
+    file_id TEXT NOT NULL,
+    media_kind TEXT NOT NULL,
+    file_name TEXT,
+    mime_type TEXT,
+    file_size INTEGER,
+    created_at REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS processed_updates (
+    update_id INTEGER PRIMARY KEY,
+    created_at REAL NOT NULL
+);
+"""
+
+POSTGRES_SCHEMA_STATEMENTS = (
+    """
+    CREATE TABLE IF NOT EXISTS users (
+        user_id BIGINT PRIMARY KEY,
+        username TEXT,
+        first_name TEXT,
+        intro_sent INTEGER NOT NULL DEFAULT 0,
+        mode TEXT NOT NULL DEFAULT 'balanced',
+        is_blocked INTEGER NOT NULL DEFAULT 0,
+        created_at DOUBLE PRECISION NOT NULL,
+        updated_at DOUBLE PRECISION NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS chats (
+        chat_id BIGINT PRIMARY KEY,
+        chat_type TEXT NOT NULL,
+        title TEXT,
+        is_paused INTEGER NOT NULL DEFAULT 0,
+        summary TEXT NOT NULL DEFAULT '',
+        updated_at DOUBLE PRECISION NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS turns (
+        id BIGSERIAL PRIMARY KEY,
+        chat_id BIGINT NOT NULL,
+        user_id BIGINT,
+        role TEXT NOT NULL,
+        content TEXT NOT NULL,
+        created_at DOUBLE PRECISION NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_turns_chat_id ON turns(chat_id, id)",
+    """
+    CREATE TABLE IF NOT EXISTS model_minute_usage (
+        id BIGSERIAL PRIMARY KEY,
+        model TEXT NOT NULL,
+        ts DOUBLE PRECISION NOT NULL,
+        tokens INTEGER NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_model_minute ON model_minute_usage(model, ts)",
+    """
+    CREATE TABLE IF NOT EXISTS model_daily_usage (
+        model TEXT NOT NULL,
+        pt_date TEXT NOT NULL,
+        requests INTEGER NOT NULL DEFAULT 0,
+        tokens INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (model, pt_date)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS user_usage (
+        id BIGSERIAL PRIMARY KEY,
+        user_id BIGINT NOT NULL,
+        ts DOUBLE PRECISION NOT NULL,
+        pt_date TEXT NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_user_usage_ts ON user_usage(user_id, ts)",
+    "CREATE INDEX IF NOT EXISTS idx_user_usage_date ON user_usage(user_id, pt_date)",
+    """
+    CREATE TABLE IF NOT EXISTS prompt_cache (
+        cache_key TEXT PRIMARY KEY,
+        model TEXT NOT NULL,
+        response_text TEXT NOT NULL,
+        created_at DOUBLE PRECISION NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS pending_media (
+        token TEXT PRIMARY KEY,
+        chat_id BIGINT NOT NULL,
+        user_id BIGINT NOT NULL,
+        file_id TEXT NOT NULL,
+        media_kind TEXT NOT NULL,
+        file_name TEXT,
+        mime_type TEXT,
+        file_size BIGINT,
+        created_at DOUBLE PRECISION NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS processed_updates (
+        update_id BIGINT PRIMARY KEY,
+        created_at DOUBLE PRECISION NOT NULL
+    )
+    """,
+)
+
+_RLS_TABLES = (
+    "users",
+    "chats",
+    "turns",
+    "model_minute_usage",
+    "model_daily_usage",
+    "user_usage",
+    "prompt_cache",
+    "pending_media",
+    "processed_updates",
+)
+
+
+class Database:
+    """Async database wrapper supporting SQLite (aiosqlite) and Supabase Postgres (asyncpg)."""
+
+    def __init__(self, db_path: str | Path = "data/bot.db", database_url: str = "") -> None:
+        self.db_path = Path(db_path)
+        self.database_url = database_url.strip()
+        self.is_postgres = self.database_url.startswith(("postgres://", "postgresql://"))
+        self._conn: aiosqlite.Connection | None = None
+        self._pool: Any = None
+
+    async def connect(self) -> None:
+        if self.is_postgres:
+            import asyncpg
+
+            # statement_cache_size=0 is required for Supabase Transaction Pooler (Supavisor/PgBouncer)
+            self._pool = await asyncpg.create_pool(
+                dsn=self.database_url,
+                min_size=1,
+                max_size=5,
+                command_timeout=15,
+                statement_cache_size=0,
+            )
+            async with self._pool.acquire() as conn:
+                for stmt in POSTGRES_SCHEMA_STATEMENTS:
+                    await conn.execute(stmt)
+                for tbl in _RLS_TABLES:
+                    try:
+                        await conn.execute(f"ALTER TABLE {tbl} ENABLE ROW LEVEL SECURITY")
+                    except Exception:
+                        pass
+            return
+
+        if self.db_path != Path(":memory:"):
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._conn = await aiosqlite.connect(str(self.db_path))
+        self._conn.row_factory = aiosqlite.Row
+        await self._conn.execute("PRAGMA journal_mode=WAL;")
+        await self._conn.execute("PRAGMA synchronous=NORMAL;")
+        await self._conn.execute("PRAGMA foreign_keys=ON;")
+        await self._conn.executescript(SQLITE_SCHEMA_SQL)
+        await self._conn.commit()
+
+    async def close(self) -> None:
+        if self._pool is not None:
+            await self._pool.close()
+            self._pool = None
+        if self._conn is not None:
+            await self._conn.close()
+            self._conn = None
+
+    @property
+    def conn(self) -> aiosqlite.Connection:
+        if self._conn is None:
+            raise RuntimeError("SQLite database is not connected")
+        return self._conn
+
+    @staticmethod
+    def _to_pg(sql: str) -> str:
+        """Convert '?' placeholders to '$1, $2, ...' for asyncpg."""
+        out: list[str] = []
+        idx = 0
+        for ch in sql:
+            if ch == "?":
+                idx += 1
+                out.append(f"${idx}")
+            else:
+                out.append(ch)
+        return "".join(out)
+
+    async def _execute(self, sql: str, params: tuple[Any, ...] = ()) -> None:
+        if self.is_postgres:
+            async with self._pool.acquire() as conn:
+                await conn.execute(self._to_pg(sql), *params)
+        else:
+            await self.conn.execute(sql, params)
+            await self.conn.commit()
+
+    async def _fetchone(self, sql: str, params: tuple[Any, ...] = ()) -> dict[str, Any] | None:
+        if self.is_postgres:
+            async with self._pool.acquire() as conn:
+                row = await conn.fetchrow(self._to_pg(sql), *params)
+                return dict(row) if row is not None else None
+        cur = await self.conn.execute(sql, params)
+        row = await cur.fetchone()
+        return dict(row) if row is not None else None
+
+    async def _fetchall(self, sql: str, params: tuple[Any, ...] = ()) -> list[dict[str, Any]]:
+        if self.is_postgres:
+            async with self._pool.acquire() as conn:
+                rows = await conn.fetch(self._to_pg(sql), *params)
+                return [dict(r) for r in rows]
+        cur = await self.conn.execute(sql, params)
+        rows = await cur.fetchall()
+        return [dict(r) for r in rows]
+
+    async def ping(self) -> bool:
+        row = await self._fetchone("SELECT 1 AS ok")
+        return bool(row and row.get("ok") == 1)
+
+    # ------------------------------------------------------------------
+    # Webhook update deduplication
+    # ------------------------------------------------------------------
+    async def try_claim_update_id(self, update_id: int) -> bool:
+        """Atomically claim a Telegram update_id; returns False if already processed."""
+        now = time.time()
+        if self.is_postgres:
+            async with self._pool.acquire() as conn:
+                row = await conn.fetchrow(
+                    "INSERT INTO processed_updates (update_id, created_at) VALUES ($1, $2) "
+                    "ON CONFLICT (update_id) DO NOTHING RETURNING update_id",
+                    update_id,
+                    now,
+                )
+                # Periodically prune old update IDs (>24h)
+                if update_id % 50 == 0:
+                    await conn.execute(
+                        "DELETE FROM processed_updates WHERE created_at < $1",
+                        now - 86400.0,
+                    )
+                return row is not None
+
+        cur = await self.conn.execute(
+            "INSERT OR IGNORE INTO processed_updates (update_id, created_at) VALUES (?, ?)",
+            (update_id, now),
+        )
+        claimed = cur.rowcount > 0
+        if update_id % 50 == 0:
+            await self.conn.execute(
+                "DELETE FROM processed_updates WHERE created_at < ?",
+                (now - 86400.0,),
+            )
+        await self.conn.commit()
+        return claimed
+
+    # ------------------------------------------------------------------
+    # Users & moderation
+    # ------------------------------------------------------------------
+    async def upsert_user(
+        self,
+        user_id: int,
+        username: str | None = None,
+        first_name: str | None = None,
+        default_mode: str = "balanced",
+    ) -> dict[str, Any]:
+        now = time.time()
+        sql = """
+            INSERT INTO users (user_id, username, first_name, intro_sent, mode, is_blocked, created_at, updated_at)
+            VALUES (?, ?, ?, 0, ?, 0, ?, ?)
+            ON CONFLICT(user_id) DO UPDATE SET
+                username = COALESCE(excluded.username, users.username),
+                first_name = COALESCE(excluded.first_name, users.first_name),
+                updated_at = excluded.updated_at
+        """
+        if self.is_postgres:
+            row = await self._fetchone(
+                sql + " RETURNING *",
+                (user_id, username, first_name, default_mode, now, now),
+            )
+            return row  # type: ignore[return-value]
+        await self._execute(sql, (user_id, username, first_name, default_mode, now, now))
+        return await self.get_user(user_id)  # type: ignore[return-value]
+
+    async def get_user(self, user_id: int) -> dict[str, Any] | None:
+        return await self._fetchone("SELECT * FROM users WHERE user_id = ?", (user_id,))
+
+    async def mark_intro_sent(self, user_id: int) -> None:
+        await self._execute(
+            "UPDATE users SET intro_sent = 1, updated_at = ? WHERE user_id = ?",
+            (time.time(), user_id),
+        )
+
+    async def set_user_mode(self, user_id: int, mode: str) -> None:
+        await self._execute(
+            "UPDATE users SET mode = ?, updated_at = ? WHERE user_id = ?",
+            (mode, time.time(), user_id),
+        )
+
+    async def set_user_blocked(self, user_id: int, blocked: bool) -> None:
+        now = time.time()
+        await self._execute(
+            """
+            INSERT INTO users (user_id, intro_sent, mode, is_blocked, created_at, updated_at)
+            VALUES (?, 0, 'balanced', ?, ?, ?)
+            ON CONFLICT(user_id) DO UPDATE SET
+                is_blocked = excluded.is_blocked,
+                updated_at = excluded.updated_at
+            """,
+            (user_id, 1 if blocked else 0, now, now),
+        )
+
+    async def is_user_blocked(self, user_id: int) -> bool:
+        row = await self._fetchone("SELECT is_blocked FROM users WHERE user_id = ?", (user_id,))
+        return bool(row["is_blocked"]) if row else False
+
+    # ------------------------------------------------------------------
+    # Chats & pause state
+    # ------------------------------------------------------------------
+    async def upsert_chat(
+        self, chat_id: int, chat_type: str, title: str | None = None
+    ) -> dict[str, Any]:
+        now = time.time()
+        sql = """
+            INSERT INTO chats (chat_id, chat_type, title, is_paused, summary, updated_at)
+            VALUES (?, ?, ?, 0, '', ?)
+            ON CONFLICT(chat_id) DO UPDATE SET
+                chat_type = excluded.chat_type,
+                title = COALESCE(excluded.title, chats.title),
+                updated_at = excluded.updated_at
+        """
+        if self.is_postgres:
+            row = await self._fetchone(sql + " RETURNING *", (chat_id, chat_type, title, now))
+            return row  # type: ignore[return-value]
+        await self._execute(sql, (chat_id, chat_type, title, now))
+        return await self._fetchone("SELECT * FROM chats WHERE chat_id = ?", (chat_id,))  # type: ignore[return-value]
+
+    async def is_chat_paused(self, chat_id: int) -> bool:
+        row = await self._fetchone("SELECT is_paused FROM chats WHERE chat_id = ?", (chat_id,))
+        return bool(row["is_paused"]) if row else False
+
+    async def toggle_chat_paused(self, chat_id: int, paused: bool | None = None) -> bool:
+        now = time.time()
+        if paused is None:
+            paused = not await self.is_chat_paused(chat_id)
+        await self._execute(
+            """
+            INSERT INTO chats (chat_id, chat_type, is_paused, summary, updated_at)
+            VALUES (?, 'unknown', ?, '', ?)
+            ON CONFLICT(chat_id) DO UPDATE SET
+                is_paused = excluded.is_paused,
+                updated_at = excluded.updated_at
+            """,
+            (chat_id, 1 if paused else 0, now),
+        )
+        return paused
+
+    # ------------------------------------------------------------------
+    # Conversation memory
+    # ------------------------------------------------------------------
+    async def add_turn(
+        self, chat_id: int, role: str, content: str, user_id: int | None = None
+    ) -> None:
+        await self._execute(
+            "INSERT INTO turns (chat_id, user_id, role, content, created_at) VALUES (?, ?, ?, ?, ?)",
+            (chat_id, user_id, role, content, time.time()),
+        )
+
+    async def get_turns(self, chat_id: int) -> list[dict[str, Any]]:
+        return await self._fetchall(
+            "SELECT id, chat_id, user_id, role, content, created_at FROM turns WHERE chat_id = ? ORDER BY id ASC",
+            (chat_id,),
+        )
+
+    async def get_chat_context_snapshot(
+        self, chat_id: int, max_turns: int
+    ) -> tuple[str, list[dict[str, Any]]]:
+        """Fetch chat summary and recent N turns in minimal DB round-trips."""
+        row = await self._fetchone("SELECT summary FROM chats WHERE chat_id = ?", (chat_id,))
+        summary = str(row["summary"]) if row and row["summary"] else ""
+        turns = await self._fetchall(
+            "SELECT id, role, content FROM turns WHERE chat_id = ? ORDER BY id DESC LIMIT ?",
+            (chat_id, max_turns),
+        )
+        turns.reverse()
+        return summary, turns
+
+    async def get_chat_summary(self, chat_id: int) -> str:
+        row = await self._fetchone("SELECT summary FROM chats WHERE chat_id = ?", (chat_id,))
+        return str(row["summary"]) if row and row["summary"] else ""
+
+    async def set_chat_summary(self, chat_id: int, summary: str) -> None:
+        await self._execute(
+            """
+            INSERT INTO chats (chat_id, chat_type, is_paused, summary, updated_at)
+            VALUES (?, 'private', 0, ?, ?)
+            ON CONFLICT(chat_id) DO UPDATE SET
+                summary = excluded.summary,
+                updated_at = excluded.updated_at
+            """,
+            (chat_id, summary, time.time()),
+        )
+
+    async def delete_turns_before_id(self, chat_id: int, min_keep_id: int) -> None:
+        await self._execute(
+            "DELETE FROM turns WHERE chat_id = ? AND id < ?",
+            (chat_id, min_keep_id),
+        )
+
+    async def clear_chat_memory(self, chat_id: int) -> None:
+        if self.is_postgres:
+            async with self._pool.acquire() as conn:
+                await conn.execute("DELETE FROM turns WHERE chat_id = $1", chat_id)
+                await conn.execute(
+                    "UPDATE chats SET summary = '', updated_at = $1 WHERE chat_id = $2",
+                    time.time(),
+                    chat_id,
+                )
+            return
+        await self.conn.execute("DELETE FROM turns WHERE chat_id = ?", (chat_id,))
+        await self.conn.execute(
+            "UPDATE chats SET summary = '', updated_at = ? WHERE chat_id = ?",
+            (time.time(), chat_id),
+        )
+        await self.conn.commit()
+
+    async def forget_user(self, user_id: int) -> None:
+        """Delete user profile, private chat history, and anonymize group turns."""
+        if self.is_postgres:
+            async with self._pool.acquire() as conn:
+                await conn.execute("DELETE FROM turns WHERE chat_id = $1", user_id)
+                await conn.execute("UPDATE turns SET user_id = NULL WHERE user_id = $1", user_id)
+                await conn.execute("DELETE FROM chats WHERE chat_id = $1", user_id)
+                await conn.execute("DELETE FROM pending_media WHERE user_id = $1", user_id)
+                await conn.execute("DELETE FROM users WHERE user_id = $1", user_id)
+            return
+        await self.conn.execute("DELETE FROM turns WHERE chat_id = ?", (user_id,))
+        await self.conn.execute("UPDATE turns SET user_id = NULL WHERE user_id = ?", (user_id,))
+        await self.conn.execute("DELETE FROM chats WHERE chat_id = ?", (user_id,))
+        await self.conn.execute("DELETE FROM pending_media WHERE user_id = ?", (user_id,))
+        await self.conn.execute("DELETE FROM users WHERE user_id = ?", (user_id,))
+        await self.conn.commit()
+
+    # ------------------------------------------------------------------
+    # Quota usage helpers (single-query snapshots for speed)
+    # ------------------------------------------------------------------
+    async def get_model_usage_snapshot(
+        self, model_name: str, minute_cutoff: float, pt_date: str
+    ) -> tuple[int, int, int]:
+        """Return (used_rpm, used_tpm, used_rpd) in one SQL round-trip."""
+        row = await self._fetchone(
+            """
+            SELECT
+                (SELECT COUNT(*) FROM model_minute_usage WHERE model = ? AND ts >= ?) AS used_rpm,
+                (SELECT COALESCE(SUM(tokens), 0) FROM model_minute_usage WHERE model = ? AND ts >= ?) AS used_tpm,
+                (SELECT COALESCE((SELECT requests FROM model_daily_usage WHERE model = ? AND pt_date = ?), 0)) AS used_rpd
+            """,
+            (model_name, minute_cutoff, model_name, minute_cutoff, model_name, pt_date),
+        )
+        if not row:
+            return 0, 0, 0
+        return int(row["used_rpm"]), int(row["used_tpm"]), int(row["used_rpd"])
+
+    async def record_model_usage_rows(
+        self, model_name: str, ts: float, pt_date: str, tokens: int
+    ) -> None:
+        if self.is_postgres:
+            async with self._pool.acquire() as conn:
+                await conn.execute(
+                    "INSERT INTO model_minute_usage (model, ts, tokens) VALUES ($1, $2, $3)",
+                    model_name,
+                    ts,
+                    tokens,
+                )
+                await conn.execute(
+                    """
+                    INSERT INTO model_daily_usage (model, pt_date, requests, tokens)
+                    VALUES ($1, $2, 1, $3)
+                    ON CONFLICT(model, pt_date) DO UPDATE SET
+                        requests = model_daily_usage.requests + 1,
+                        tokens = model_daily_usage.tokens + excluded.tokens
+                    """,
+                    model_name,
+                    pt_date,
+                    tokens,
+                )
+                await conn.execute(
+                    "DELETE FROM model_minute_usage WHERE ts < $1",
+                    ts - 120.0,
+                )
+            return
+
+        await self.conn.execute(
+            "INSERT INTO model_minute_usage (model, ts, tokens) VALUES (?, ?, ?)",
+            (model_name, ts, tokens),
+        )
+        await self.conn.execute(
+            """
+            INSERT INTO model_daily_usage (model, pt_date, requests, tokens)
+            VALUES (?, ?, 1, ?)
+            ON CONFLICT(model, pt_date) DO UPDATE SET
+                requests = model_daily_usage.requests + 1,
+                tokens = model_daily_usage.tokens + excluded.tokens
+            """,
+            (model_name, pt_date, tokens),
+        )
+        await self.conn.execute(
+            "DELETE FROM model_minute_usage WHERE ts < ?",
+            (ts - 120.0,),
+        )
+        await self.conn.commit()
+
+    async def get_user_usage_counts(
+        self, user_id: int, hour_cutoff: float, pt_date: str
+    ) -> tuple[int, int]:
+        """Return (hourly_used, daily_used) in one SQL round-trip."""
+        row = await self._fetchone(
+            """
+            SELECT
+                (SELECT COUNT(*) FROM user_usage WHERE user_id = ? AND ts >= ?) AS hourly_used,
+                (SELECT COUNT(*) FROM user_usage WHERE user_id = ? AND pt_date = ?) AS daily_used
+            """,
+            (user_id, hour_cutoff, user_id, pt_date),
+        )
+        if not row:
+            return 0, 0
+        return int(row["hourly_used"]), int(row["daily_used"])
+
+    async def record_user_usage_row(self, user_id: int, ts: float, pt_date: str) -> None:
+        if self.is_postgres:
+            async with self._pool.acquire() as conn:
+                await conn.execute(
+                    "INSERT INTO user_usage (user_id, ts, pt_date) VALUES ($1, $2, $3)",
+                    user_id,
+                    ts,
+                    pt_date,
+                )
+                await conn.execute("DELETE FROM user_usage WHERE ts < $1", ts - 172800.0)
+            return
+        await self.conn.execute(
+            "INSERT INTO user_usage (user_id, ts, pt_date) VALUES (?, ?, ?)",
+            (user_id, ts, pt_date),
+        )
+        await self.conn.execute("DELETE FROM user_usage WHERE ts < ?", (ts - 172800.0,))
+        await self.conn.commit()
+
+    async def get_daily_usage_map(self, pt_date: str) -> dict[str, tuple[int, int]]:
+        rows = await self._fetchall(
+            "SELECT model, requests, tokens FROM model_daily_usage WHERE pt_date = ?",
+            (pt_date,),
+        )
+        return {str(r["model"]): (int(r["requests"]), int(r["tokens"])) for r in rows}
+
+    # ------------------------------------------------------------------
+    # Prompt cache
+    # ------------------------------------------------------------------
+    async def get_cached_response(self, cache_key: str, ttl_sec: int) -> tuple[str, str] | None:
+        if ttl_sec <= 0:
+            return None
+        cutoff = time.time() - ttl_sec
+        row = await self._fetchone(
+            "SELECT model, response_text, created_at FROM prompt_cache WHERE cache_key = ?",
+            (cache_key,),
+        )
+        if not row:
+            return None
+        if float(row["created_at"]) < cutoff:
+            await self._execute("DELETE FROM prompt_cache WHERE cache_key = ?", (cache_key,))
+            return None
+        return str(row["model"]), str(row["response_text"])
+
+    async def set_cached_response(self, cache_key: str, model: str, response_text: str) -> None:
+        await self._execute(
+            """
+            INSERT INTO prompt_cache (cache_key, model, response_text, created_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(cache_key) DO UPDATE SET
+                model = excluded.model,
+                response_text = excluded.response_text,
+                created_at = excluded.created_at
+            """,
+            (cache_key, model, response_text, time.time()),
+        )
+
+    # ------------------------------------------------------------------
+    # Pending captionless media
+    # ------------------------------------------------------------------
+    async def save_pending_media(
+        self,
+        token: str,
+        chat_id: int,
+        user_id: int,
+        file_id: str,
+        media_kind: str,
+        file_name: str | None = None,
+        mime_type: str | None = None,
+        file_size: int | None = None,
+    ) -> None:
+        await self._execute(
+            """
+            INSERT INTO pending_media (token, chat_id, user_id, file_id, media_kind, file_name, mime_type, file_size, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (token, chat_id, user_id, file_id, media_kind, file_name, mime_type, file_size, time.time()),
+        )
+
+    async def get_pending_media(self, token: str, ttl_sec: int) -> dict[str, Any] | None:
+        row = await self._fetchone("SELECT * FROM pending_media WHERE token = ?", (token,))
+        if not row:
+            return None
+        if time.time() - float(row["created_at"]) > ttl_sec:
+            await self._execute("DELETE FROM pending_media WHERE token = ?", (token,))
+            return None
+        return row
+
+    async def delete_pending_media(self, token: str) -> None:
+        await self._execute("DELETE FROM pending_media WHERE token = ?", (token,))
+
+    # ------------------------------------------------------------------
+    # Global stats (for /stats owner command)
+    # ------------------------------------------------------------------
+    async def get_global_stats(self, pt_date: str) -> dict[str, Any]:
+        counts = await self._fetchone(
+            """
+            SELECT
+                (SELECT COUNT(*) FROM users) AS total_users,
+                (SELECT COUNT(*) FROM users WHERE is_blocked = 1) AS blocked_users,
+                (SELECT COUNT(*) FROM chats) AS total_chats,
+                (SELECT COUNT(*) FROM turns) AS total_turns
+            """
+        )
+        daily_rows = await self._fetchall(
+            "SELECT model, requests, tokens FROM model_daily_usage WHERE pt_date = ? ORDER BY requests DESC",
+            (pt_date,),
+        )
+        return {
+            "total_users": int(counts["total_users"]) if counts else 0,
+            "blocked_users": int(counts["blocked_users"]) if counts else 0,
+            "total_chats": int(counts["total_chats"]) if counts else 0,
+            "total_turns": int(counts["total_turns"]) if counts else 0,
+            "today_models": daily_rows,
+        }

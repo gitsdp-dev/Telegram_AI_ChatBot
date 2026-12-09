@@ -1,0 +1,13 @@
+.env
+.env.*
+.venv/
+venv/
+data/
+*.db
+*.db-wal
+*.db-shm
+tests/
+__pycache__/
+.pytest_cache/
+logs/
+*.log
