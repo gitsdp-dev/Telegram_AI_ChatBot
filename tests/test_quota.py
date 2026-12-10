@@ -228,3 +228,53 @@ async def test_429_retries_at_most_twice_then_falls_back(tmp_path: Path, monkeyp
             )
     finally:
         await db.close()
+
+
+@pytest.mark.asyncio
+async def test_503_falls_back_immediately_with_cooldown_and_deferred_usage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123456:TESTTOKEN_ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+    monkeypatch.setenv("GEMINI_API_KEY", "AIzaTestFakeKey1234567890abcdefghij")
+    monkeypatch.setenv("OWNER_TELEGRAM_ID", "999")
+
+    cfg = load_config(_write_test_config(tmp_path), env_path=None)
+    db = Database(tmp_path / "test503.db")
+    await db.connect()
+    try:
+        guard = QuotaGuard(db, cfg)
+        client = GeminiClient(cfg, guard)
+        calls: list[str] = []
+
+        async def fake_invoke(*, model_name, contents, gen_cfg, on_text_chunk):
+            calls.append(model_name)
+            if model_name == "gemini-3.5-flash-lite":
+                raise RuntimeError("503 UNAVAILABLE")
+            return "Fast fallback!", 30
+
+        async def fake_count(*_args, **_kwargs):
+            return 20
+
+        monkeypatch.setattr(client, "_invoke_model", fake_invoke)
+        monkeypatch.setattr(client, "estimate_tokens", fake_count)
+
+        res = await client.generate_with_fallback(
+            candidate_models=("gemini-3.5-flash-lite", "gemini-3.6-flash"),
+            contents=["hi"],
+            prechecked_tokens=500,
+            defer_usage_record=True,
+        )
+        # 503 must NOT retry primary when fallback exists
+        assert calls == ["gemini-3.5-flash-lite", "gemini-3.6-flash"]
+        assert res.model == "gemini-3.6-flash"
+        assert res.text == "Fast fallback!"
+
+        # Overloaded model should be on temporary cooldown
+        d_primary = await guard.check_model_available("gemini-3.5-flash-lite", estimated_tokens=20)
+        assert not d_primary.allowed
+
+        # Usage was deferred, so daily usage is still empty until caller records it
+        snap = await db.get_models_usage_snapshot(0.0, guard.current_pt_date())
+        assert snap == {}
+    finally:
+        await db.close()

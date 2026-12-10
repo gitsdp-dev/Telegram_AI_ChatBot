@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
 import secrets
 
@@ -56,16 +57,17 @@ async def handle_private_message(message: Message, bot: Bot, deps: BotDeps) -> N
         return
 
     user_id = message.from_user.id
-    if await deps.db.is_user_blocked(user_id):
-        return
-
-    user_row = await deps.db.upsert_user(
-        user_id=user_id,
-        username=message.from_user.username,
-        first_name=message.from_user.first_name,
-        default_mode=deps.config.bot.default_mode,
+    user_row, chat_row = await asyncio.gather(
+        deps.db.upsert_user(
+            user_id=user_id,
+            username=message.from_user.username,
+            first_name=message.from_user.first_name,
+            default_mode=deps.config.bot.default_mode,
+        ),
+        deps.db.upsert_chat(message.chat.id, message.chat.type, message.chat.full_name),
     )
-    await deps.db.upsert_chat(message.chat.id, message.chat.type, message.chat.full_name)
+    if int(user_row.get("is_blocked", 0)):
+        return
 
     # Exact intro message on user's first direct message if /start wasn't used
     if not int(user_row.get("intro_sent", 0)):
@@ -123,6 +125,8 @@ async def handle_private_message(message: Message, bot: Bot, deps: BotDeps) -> N
         prompt_text=raw_text,
         media=media,
         extra_context=extra_ctx,
+        user_row=user_row,
+        chat_row=chat_row,
     )
 
 
@@ -152,16 +156,17 @@ async def handle_group_message(message: Message, bot: Bot, deps: BotDeps) -> Non
         return
 
     user_id = message.from_user.id
-    if await deps.db.is_user_blocked(user_id):
-        return
-
-    await deps.db.upsert_user(
-        user_id=user_id,
-        username=message.from_user.username,
-        first_name=message.from_user.first_name,
-        default_mode=deps.config.bot.default_mode,
+    user_row, chat_row = await asyncio.gather(
+        deps.db.upsert_user(
+            user_id=user_id,
+            username=message.from_user.username,
+            first_name=message.from_user.first_name,
+            default_mode=deps.config.bot.default_mode,
+        ),
+        deps.db.upsert_chat(message.chat.id, message.chat.type, message.chat.title),
     )
-    await deps.db.upsert_chat(message.chat.id, message.chat.type, message.chat.title)
+    if int(user_row.get("is_blocked", 0)):
+        return
 
     media = inspect_message_media(message)
     cleaned_prompt = _strip_bot_mention(raw_text, bot_username)
@@ -215,4 +220,6 @@ async def handle_group_message(message: Message, bot: Bot, deps: BotDeps) -> Non
         prompt_text=cleaned_prompt,
         media=media,
         extra_context=extra_ctx,
+        user_row=user_row,
+        chat_row=chat_row,
     )

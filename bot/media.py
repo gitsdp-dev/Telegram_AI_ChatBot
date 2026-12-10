@@ -15,10 +15,7 @@ from typing import Any
 
 from aiogram import Bot
 from aiogram.types import Message
-from docx import Document as DocxDocument
 from google.genai import types
-from openpyxl import load_workbook
-from pypdf import PdfReader
 
 from bot.config import AppConfig
 from bot.gemini_client import GeminiClient
@@ -196,6 +193,8 @@ def safe_extract_zip_text(
 
 
 def _extract_docx_text(data: bytes, max_chars: int) -> str:
+    from docx import Document as DocxDocument
+
     doc = DocxDocument(io.BytesIO(data))
     parts: list[str] = [p.text for p in doc.paragraphs if p.text.strip()]
     for table in doc.tables:
@@ -208,6 +207,8 @@ def _extract_docx_text(data: bytes, max_chars: int) -> str:
 
 
 def _extract_xlsx_text(data: bytes, max_chars: int) -> str:
+    from openpyxl import load_workbook
+
     wb = load_workbook(io.BytesIO(data), read_only=True, data_only=True)
     out: list[str] = []
     try:
@@ -230,6 +231,8 @@ def _extract_xlsx_text(data: bytes, max_chars: int) -> str:
 
 
 def _extract_pdf_text(data: bytes, max_chars: int) -> str:
+    from pypdf import PdfReader
+
     reader = PdfReader(io.BytesIO(data))
     pages: list[str] = []
     for idx, page in enumerate(reader.pages, start=1):

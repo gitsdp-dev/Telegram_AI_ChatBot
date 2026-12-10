@@ -31,11 +31,17 @@ class MemoryManager:
         self.router = router
         self.gemini = gemini
 
-    async def get_context(self, chat_id: int) -> tuple[str, list[types.Content]]:
+    async def get_context(
+        self, chat_id: int, *, known_summary: str | None = None
+    ) -> tuple[str, list[types.Content]]:
         """Return (rolling_summary, recent_gemini_contents) for a chat."""
-        summary, recent = await self.db.get_chat_context_snapshot(
-            chat_id, self.config.memory.max_turns
-        )
+        if known_summary is not None:
+            summary = known_summary
+            recent = await self.db.get_recent_turns(chat_id, self.config.memory.max_turns)
+        else:
+            summary, recent = await self.db.get_chat_context_snapshot(
+                chat_id, self.config.memory.max_turns
+            )
 
         contents: list[types.Content] = []
         for row in recent:
@@ -55,16 +61,33 @@ class MemoryManager:
         user_id: int | None,
         user_text: str,
         model_text: str,
+        known_turn_count: int | None = None,
     ) -> None:
         """Persist user & assistant turns and compact older turns if threshold exceeded."""
+        entries: list[tuple[str, str, int | None]] = []
         if user_text.strip():
-            await self.db.add_turn(chat_id, "user", user_text.strip(), user_id=user_id)
+            entries.append(("user", user_text.strip(), user_id))
         if model_text.strip():
-            await self.db.add_turn(chat_id, "model", model_text.strip(), user_id=None)
+            entries.append(("model", model_text.strip(), None))
+
+        if entries:
+            await self.db.add_turns_batch(chat_id, entries)
+
+        # Skip querying turns table when we already know history is below max_turns
+        if (
+            known_turn_count is not None
+            and known_turn_count < self.config.memory.max_turns
+            and (known_turn_count + len(entries)) <= self.config.memory.summarize_after_turns
+        ):
+            return
 
         await self._maybe_summarize(chat_id)
 
     async def _maybe_summarize(self, chat_id: int) -> None:
+        total = await self.db.count_turns(chat_id)
+        if total <= self.config.memory.summarize_after_turns:
+            return
+
         turns = await self.db.get_turns(chat_id)
         if len(turns) <= self.config.memory.summarize_after_turns:
             return

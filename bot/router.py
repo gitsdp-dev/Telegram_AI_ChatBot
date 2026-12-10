@@ -17,6 +17,7 @@ class RoutePlan:
     candidates: tuple[str, ...]
     reason: str
     is_image_gen: bool = False
+    checked_tokens: int = 500
 
 
 _IMAGE_GEN_RE = re.compile(
@@ -116,7 +117,7 @@ class SmartRouter:
                 if m not in raw_chain:
                     raw_chain.append(m)
 
-        eligible: list[str] = []
+        capable: list[str] = []
         for model_name in raw_chain:
             spec = self.config.models.get(model_name)
             if spec is None:
@@ -125,13 +126,17 @@ class SmartRouter:
                 continue
             if requires_av and not spec.supports_audio_video:
                 continue
-            decision = await self.quota.check_model_available(
-                model_name, estimated_tokens=estimated_tokens
-            )
-            if decision.allowed:
-                eligible.append(model_name)
+            capable.append(model_name)
 
-        return RoutePlan(tier=tier, candidates=tuple(eligible), reason=reason)
+        eligible = await self.quota.filter_available_models(
+            capable, estimated_tokens=estimated_tokens
+        )
+        return RoutePlan(
+            tier=tier,
+            candidates=tuple(eligible),
+            reason=reason,
+            checked_tokens=estimated_tokens,
+        )
 
     @staticmethod
     def make_cache_key(*, prompt: str, mode: str) -> str:

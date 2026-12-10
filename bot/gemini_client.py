@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import random
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Awaitable, Callable
@@ -43,6 +44,8 @@ def _is_rate_limit_error(exc: Exception) -> bool:
 
 
 def _is_transient_server_error(exc: Exception) -> bool:
+    if isinstance(exc, (asyncio.TimeoutError, TimeoutError)):
+        return True
     code = getattr(exc, "code", None)
     if isinstance(code, int) and code in (500, 502, 503, 504):
         return True
@@ -58,10 +61,22 @@ class GeminiClient:
         self.quota = quota
         self._client = genai.Client(api_key=config.secrets.gemini_api_key)
 
-    def _build_config(self, spec: ModelSpec, system_prompt: str, max_output_tokens: int | None = None) -> tuple[types.GenerateContentConfig, str | None]:
+    def _build_config(
+        self,
+        spec: ModelSpec,
+        system_prompt: str,
+        max_output_tokens: int | None = None,
+        thinking_override: str | None = None,
+    ) -> tuple[types.GenerateContentConfig, str | None]:
         kwargs: dict[str, Any] = {
             "max_output_tokens": max_output_tokens or spec.max_output_tokens,
         }
+        try:
+            kwargs["automatic_function_calling"] = types.AutomaticFunctionCallingConfig(
+                disable=True
+            )
+        except Exception:
+            pass
         prepend_system: str | None = None
         if system_prompt:
             if spec.supports_system_instruction:
@@ -69,10 +84,11 @@ class GeminiClient:
             else:
                 prepend_system = system_prompt
 
-        if spec.supports_thinking and spec.thinking_level:
+        effective_thinking = thinking_override or spec.thinking_level
+        if spec.supports_thinking and effective_thinking:
             try:
                 kwargs["thinking_config"] = types.ThinkingConfig(
-                    thinking_level=spec.thinking_level
+                    thinking_level=effective_thinking
                 )
             except Exception:
                 # Graceful fallback if SDK expects enum/different field
@@ -139,6 +155,10 @@ class GeminiClient:
         system_prompt: str = "",
         on_text_chunk: Callable[[str], Awaitable[None]] | None = None,
         max_output_tokens: int | None = None,
+        prechecked_tokens: int | None = None,
+        defer_usage_record: bool = False,
+        request_timeout_sec: float = 25.0,
+        thinking_override: str | None = None,
     ) -> GenerationResult:
         """Try candidate models in order with bounded 429 exponential backoff (max 2 retries)."""
         if not candidate_models:
@@ -146,35 +166,49 @@ class GeminiClient:
 
         last_error: Exception | None = None
         max_retries = min(2, self.config.zero_cost.max_429_retries)
+        total_candidates = len(candidate_models)
 
-        for model_name in candidate_models:
+        for idx, model_name in enumerate(candidate_models):
             permitted, perm_reason = self.quota.is_model_permitted(model_name)
             if not permitted:
                 logger.warning("Blocked model %s: %s", model_name, perm_reason)
                 continue
 
+            if self.quota._is_in_cooldown(model_name, time.time()):
+                logger.info("Skipping %s (temporary cooldown)", model_name)
+                continue
+
             spec = self.config.models[model_name]
-            gen_cfg, prepend_sys = self._build_config(spec, system_prompt, max_output_tokens)
+            gen_cfg, prepend_sys = self._build_config(
+                spec, system_prompt, max_output_tokens, thinking_override=thinking_override
+            )
             prepared_contents = self._prepare_contents(contents, prepend_sys)
             est_tokens = await self.estimate_tokens(model_name, prepared_contents)
 
-            decision = await self.quota.check_model_available(
-                model_name, estimated_tokens=est_tokens
-            )
-            if not decision.allowed:
-                logger.info("Skipping %s due to quota guard: %s", model_name, decision.reason)
-                continue
+            # Skip redundant DB round-trip when SmartRouter just checked >= est_tokens
+            if prechecked_tokens is None or est_tokens > prechecked_tokens:
+                decision = await self.quota.check_model_available(
+                    model_name, estimated_tokens=est_tokens
+                )
+                if not decision.allowed:
+                    logger.info("Skipping %s due to quota guard: %s", model_name, decision.reason)
+                    continue
 
+            has_fallback = idx < (total_candidates - 1)
             for attempt in range(max_retries + 1):
                 try:
-                    full_text, actual_tokens = await self._invoke_model(
-                        model_name=model_name,
-                        contents=prepared_contents,
-                        gen_cfg=gen_cfg,
-                        on_text_chunk=on_text_chunk,
+                    full_text, actual_tokens = await asyncio.wait_for(
+                        self._invoke_model(
+                            model_name=model_name,
+                            contents=prepared_contents,
+                            gen_cfg=gen_cfg,
+                            on_text_chunk=on_text_chunk,
+                        ),
+                        timeout=request_timeout_sec,
                     )
                     total_tokens = actual_tokens if actual_tokens > 0 else (est_tokens + max(1, len(full_text) // 4))
-                    await self.quota.record_model_usage(model_name, total_tokens)
+                    if not defer_usage_record:
+                        await self.quota.record_model_usage(model_name, total_tokens)
                     return GenerationResult(
                         text=full_text,
                         model=model_name,
@@ -207,9 +241,13 @@ class GeminiClient:
                         )
                         self.quota.set_model_cooldown(model_name, seconds=65.0)
                         break
-                    if _is_transient_server_error(exc) and attempt < 1:
-                        await asyncio.sleep(1.0)
-                        continue
+                    if _is_transient_server_error(exc):
+                        self.quota.set_model_cooldown(model_name, seconds=30.0)
+                        if not has_fallback and attempt < 1:
+                            await asyncio.sleep(0.3)
+                            continue
+                        logger.warning("Transient error on %s (%s); falling back immediately", model_name, safe_msg)
+                        break
                     logger.warning("Model %s failed (%s); falling back", model_name, safe_msg)
                     break
 

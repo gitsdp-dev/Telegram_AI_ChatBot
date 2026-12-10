@@ -191,6 +191,8 @@ async def health_check(request: Request) -> dict[str, str]:
     try:
         rt = await _get_runtime()
         ok = await rt.db.ping()
+        if ok:
+            await rt.db.prune_processed_updates()
         resp: dict[str, str] = {
             "status": "ok" if ok else "degraded",
             "db": "postgres" if rt.db.is_postgres else "sqlite",

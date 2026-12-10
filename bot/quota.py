@@ -84,31 +84,21 @@ class QuotaGuard:
                 return False, f"Model '{model_name}' is on paid_only_blocklist"
         return True, "ok"
 
-    async def check_model_available(
+    def _evaluate_model_decision(
         self,
         model_name: str,
-        estimated_tokens: int = 500,
         *,
-        now: float | None = None,
+        used_rpm: int,
+        used_tpm: int,
+        used_rpd: int,
+        estimated_tokens: int,
     ) -> QuotaDecision:
-        now_ts = now if now is not None else time.time()
-        permitted, perm_reason = self.is_model_permitted(model_name)
-        if not permitted:
-            return QuotaDecision(allowed=False, reason=perm_reason)
-
-        if self._is_in_cooldown(model_name, now_ts):
-            return QuotaDecision(allowed=False, reason="Model in temporary 429 cooldown")
-
         spec: ModelSpec = self.config.models[model_name]
         threshold = self.config.zero_cost.safety_threshold
 
         cap_rpm = _safe_cap(spec.rpm, threshold)
         cap_tpm = _safe_cap(spec.tpm, threshold)
         cap_rpd = _safe_cap(spec.rpd, threshold)
-
-        used_rpm, used_tpm, used_rpd = await self.db.get_model_usage_snapshot(
-            model_name, now_ts - 60.0, self.current_pt_date(now_ts)
-        )
 
         if used_rpm + 1 > cap_rpm:
             return QuotaDecision(
@@ -155,6 +145,65 @@ class QuotaGuard:
             cap_tpm=cap_tpm,
             used_rpd=used_rpd,
             cap_rpd=cap_rpd,
+        )
+
+    async def filter_available_models(
+        self,
+        model_names: list[str],
+        estimated_tokens: int = 500,
+        *,
+        now: float | None = None,
+    ) -> list[str]:
+        """Filter candidate models in ONE single DB round-trip."""
+        now_ts = now if now is not None else time.time()
+        pre_filtered = [
+            m
+            for m in model_names
+            if self.is_model_permitted(m)[0] and not self._is_in_cooldown(m, now_ts)
+        ]
+        if not pre_filtered:
+            return []
+
+        snapshot = await self.db.get_models_usage_snapshot(
+            now_ts - 60.0, self.current_pt_date(now_ts)
+        )
+        eligible: list[str] = []
+        for model_name in pre_filtered:
+            used_rpm, used_tpm, used_rpd = snapshot.get(model_name, (0, 0, 0))
+            if self._evaluate_model_decision(
+                model_name,
+                used_rpm=used_rpm,
+                used_tpm=used_tpm,
+                used_rpd=used_rpd,
+                estimated_tokens=estimated_tokens,
+            ).allowed:
+                eligible.append(model_name)
+        return eligible
+
+    async def check_model_available(
+        self,
+        model_name: str,
+        estimated_tokens: int = 500,
+        *,
+        now: float | None = None,
+    ) -> QuotaDecision:
+        now_ts = now if now is not None else time.time()
+        permitted, perm_reason = self.is_model_permitted(model_name)
+        if not permitted:
+            return QuotaDecision(allowed=False, reason=perm_reason)
+
+        if self._is_in_cooldown(model_name, now_ts):
+            return QuotaDecision(allowed=False, reason="Model in temporary 429 cooldown")
+
+        used_rpm, used_tpm, used_rpd = await self.db.get_model_usage_snapshot(
+            model_name, now_ts - 60.0, self.current_pt_date(now_ts)
+        )
+        return self._evaluate_model_decision(
+            model_name,
+            used_rpm=used_rpm,
+            used_tpm=used_tpm,
+            used_rpd=used_rpd,
+            estimated_tokens=estimated_tokens,
         )
 
     async def record_model_usage(

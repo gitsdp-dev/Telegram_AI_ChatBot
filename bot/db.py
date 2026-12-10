@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import ipaddress
 import logging
 import os
@@ -333,8 +334,8 @@ class Database:
         pool = await asyncpg.create_pool(
             dsn=dsn,
             ssl=ssl_arg,
-            min_size=0,
-            max_size=3,
+            min_size=1,
+            max_size=6,
             timeout=8.0,
             command_timeout=15,
             max_inactive_connection_lifetime=60.0,
@@ -342,12 +343,12 @@ class Database:
         )
         try:
             async with pool.acquire() as conn:
-                existing_count = await conn.fetchval(
-                    "SELECT COUNT(*) FROM information_schema.tables "
-                    "WHERE table_schema = 'public' AND table_name = ANY($1::text[])",
+                all_exist = await conn.fetchval(
+                    "SELECT COALESCE(bool_and(to_regclass('public.' || t) IS NOT NULL), false) "
+                    "FROM unnest($1::text[]) AS t",
                     list(_RLS_TABLES),
                 )
-                if int(existing_count or 0) < len(_RLS_TABLES):
+                if not all_exist:
                     for stmt in POSTGRES_SCHEMA_STATEMENTS:
                         await conn.execute(stmt)
                     for tbl in _RLS_TABLES:
@@ -498,12 +499,6 @@ class Database:
                     update_id,
                     now,
                 )
-                # Periodically prune old update IDs (>24h)
-                if update_id % 50 == 0:
-                    await conn.execute(
-                        "DELETE FROM processed_updates WHERE created_at < $1",
-                        now - 86400.0,
-                    )
                 return row is not None
 
         cur = await self.conn.execute(
@@ -511,13 +506,13 @@ class Database:
             (update_id, now),
         )
         claimed = cur.rowcount > 0
-        if update_id % 50 == 0:
-            await self.conn.execute(
-                "DELETE FROM processed_updates WHERE created_at < ?",
-                (now - 86400.0,),
-            )
         await self.conn.commit()
         return claimed
+
+    async def prune_processed_updates(self, older_than_sec: float = 86400.0) -> None:
+        """Remove old deduplication rows (called during periodic health checks)."""
+        cutoff = time.time() - older_than_sec
+        await self._execute("DELETE FROM processed_updates WHERE created_at < ?", (cutoff,))
 
     # ------------------------------------------------------------------
     # Users & moderation
@@ -544,8 +539,13 @@ class Database:
                 (user_id, username, first_name, default_mode, now, now),
             )
             return row  # type: ignore[return-value]
-        await self._execute(sql, (user_id, username, first_name, default_mode, now, now))
-        return await self.get_user(user_id)  # type: ignore[return-value]
+        cur = await self.conn.execute(
+            sql + " RETURNING *",
+            (user_id, username, first_name, default_mode, now, now),
+        )
+        row = await cur.fetchone()
+        await self.conn.commit()
+        return dict(row)  # type: ignore[arg-type,return-value]
 
     async def get_user(self, user_id: int) -> dict[str, Any] | None:
         return await self._fetchone("SELECT * FROM users WHERE user_id = ?", (user_id,))
@@ -597,8 +597,10 @@ class Database:
         if self.is_postgres:
             row = await self._fetchone(sql + " RETURNING *", (chat_id, chat_type, title, now))
             return row  # type: ignore[return-value]
-        await self._execute(sql, (chat_id, chat_type, title, now))
-        return await self._fetchone("SELECT * FROM chats WHERE chat_id = ?", (chat_id,))  # type: ignore[return-value]
+        cur = await self.conn.execute(sql + " RETURNING *", (chat_id, chat_type, title, now))
+        row = await cur.fetchone()
+        await self.conn.commit()
+        return dict(row)  # type: ignore[arg-type,return-value]
 
     async def is_chat_paused(self, chat_id: int) -> bool:
         row = await self._fetchone("SELECT is_paused FROM chats WHERE chat_id = ?", (chat_id,))
@@ -631,6 +633,38 @@ class Database:
             (chat_id, user_id, role, content, time.time()),
         )
 
+    async def add_turns_batch(
+        self, chat_id: int, entries: list[tuple[str, str, int | None]]
+    ) -> None:
+        """Insert multiple (role, content, user_id) turns in a single DB round-trip."""
+        if not entries:
+            return
+        now = time.time()
+        if len(entries) == 1:
+            role, content, user_id = entries[0]
+            await self.add_turn(chat_id, role, content, user_id=user_id)
+            return
+        placeholders = ", ".join("(?, ?, ?, ?, ?)" for _ in entries)
+        params: list[Any] = []
+        for idx, (role, content, user_id) in enumerate(entries):
+            params.extend((chat_id, user_id, role, content, now + idx * 1e-6))
+        await self._execute(
+            f"INSERT INTO turns (chat_id, user_id, role, content, created_at) VALUES {placeholders}",
+            tuple(params),
+        )
+
+    async def count_turns(self, chat_id: int) -> int:
+        row = await self._fetchone("SELECT COUNT(*) AS cnt FROM turns WHERE chat_id = ?", (chat_id,))
+        return int(row["cnt"]) if row else 0
+
+    async def get_recent_turns(self, chat_id: int, max_turns: int) -> list[dict[str, Any]]:
+        turns = await self._fetchall(
+            "SELECT id, role, content FROM turns WHERE chat_id = ? ORDER BY id DESC LIMIT ?",
+            (chat_id, max_turns),
+        )
+        turns.reverse()
+        return turns
+
     async def get_turns(self, chat_id: int) -> list[dict[str, Any]]:
         return await self._fetchall(
             "SELECT id, chat_id, user_id, role, content, created_at FROM turns WHERE chat_id = ? ORDER BY id ASC",
@@ -641,13 +675,15 @@ class Database:
         self, chat_id: int, max_turns: int
     ) -> tuple[str, list[dict[str, Any]]]:
         """Fetch chat summary and recent N turns in minimal DB round-trips."""
-        row = await self._fetchone("SELECT summary FROM chats WHERE chat_id = ?", (chat_id,))
+        if self.is_postgres:
+            row, turns = await asyncio.gather(
+                self._fetchone("SELECT summary FROM chats WHERE chat_id = ?", (chat_id,)),
+                self.get_recent_turns(chat_id, max_turns),
+            )
+        else:
+            row = await self._fetchone("SELECT summary FROM chats WHERE chat_id = ?", (chat_id,))
+            turns = await self.get_recent_turns(chat_id, max_turns)
         summary = str(row["summary"]) if row and row["summary"] else ""
-        turns = await self._fetchall(
-            "SELECT id, role, content FROM turns WHERE chat_id = ? ORDER BY id DESC LIMIT ?",
-            (chat_id, max_turns),
-        )
-        turns.reverse()
         return summary, turns
 
     async def get_chat_summary(self, chat_id: int) -> str:
@@ -726,32 +762,58 @@ class Database:
             return 0, 0, 0
         return int(row["used_rpm"]), int(row["used_tpm"]), int(row["used_rpd"])
 
+    async def get_models_usage_snapshot(
+        self, minute_cutoff: float, pt_date: str
+    ) -> dict[str, tuple[int, int, int]]:
+        """Return {model: (used_rpm, used_tpm, used_rpd)} for all models in ONE SQL round-trip."""
+        rows = await self._fetchall(
+            """
+            SELECT 'm' AS kind, model, COUNT(*) AS v1, COALESCE(SUM(tokens), 0) AS v2
+            FROM model_minute_usage
+            WHERE ts >= ?
+            GROUP BY model
+            UNION ALL
+            SELECT 'd' AS kind, model, requests AS v1, 0 AS v2
+            FROM model_daily_usage
+            WHERE pt_date = ?
+            """,
+            (minute_cutoff, pt_date),
+        )
+        usage: dict[str, list[int]] = {}
+        for r in rows:
+            m = str(r["model"])
+            entry = usage.setdefault(m, [0, 0, 0])
+            if r["kind"] == "m":
+                entry[0] = int(r["v1"])
+                entry[1] = int(r["v2"])
+            else:
+                entry[2] = int(r["v1"])
+        return {m: (v[0], v[1], v[2]) for m, v in usage.items()}
+
     async def record_model_usage_rows(
         self, model_name: str, ts: float, pt_date: str, tokens: int
     ) -> None:
         if self.is_postgres:
             async with self._pool.acquire() as conn:
                 await conn.execute(
-                    "INSERT INTO model_minute_usage (model, ts, tokens) VALUES ($1, $2, $3)",
-                    model_name,
-                    ts,
-                    tokens,
-                )
-                await conn.execute(
                     """
+                    WITH ins_min AS (
+                        INSERT INTO model_minute_usage (model, ts, tokens) VALUES ($1, $2, $3)
+                    ),
+                    del_min AS (
+                        DELETE FROM model_minute_usage WHERE ts < $4
+                    )
                     INSERT INTO model_daily_usage (model, pt_date, requests, tokens)
-                    VALUES ($1, $2, 1, $3)
+                    VALUES ($1, $5, 1, $3)
                     ON CONFLICT(model, pt_date) DO UPDATE SET
                         requests = model_daily_usage.requests + 1,
                         tokens = model_daily_usage.tokens + excluded.tokens
                     """,
                     model_name,
-                    pt_date,
+                    ts,
                     tokens,
-                )
-                await conn.execute(
-                    "DELETE FROM model_minute_usage WHERE ts < $1",
                     ts - 120.0,
+                    pt_date,
                 )
             return
 
@@ -795,12 +857,17 @@ class Database:
         if self.is_postgres:
             async with self._pool.acquire() as conn:
                 await conn.execute(
-                    "INSERT INTO user_usage (user_id, ts, pt_date) VALUES ($1, $2, $3)",
+                    """
+                    WITH del_old AS (
+                        DELETE FROM user_usage WHERE ts < $3
+                    )
+                    INSERT INTO user_usage (user_id, ts, pt_date) VALUES ($1, $2, $4)
+                    """,
                     user_id,
                     ts,
+                    ts - 172800.0,
                     pt_date,
                 )
-                await conn.execute("DELETE FROM user_usage WHERE ts < $1", ts - 172800.0)
             return
         await self.conn.execute(
             "INSERT INTO user_usage (user_id, ts, pt_date) VALUES (?, ?, ?)",

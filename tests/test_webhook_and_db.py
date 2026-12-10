@@ -147,6 +147,26 @@ async def test_update_id_deduplication_and_ping(tmp_path: Path) -> None:
         # Duplicate Telegram webhook retry must be rejected
         assert await db.try_claim_update_id(10001) is False
         assert await db.try_claim_update_id(10002) is True
+
+        # Batch turns & batched model usage snapshot
+        await db.add_turns_batch(
+            12345,
+            [("user", "hi brother", 12345), ("model", "Hey there!", None)],
+        )
+        recent = await db.get_recent_turns(12345, 10)
+        assert [t["role"] for t in recent] == ["user", "model"]
+        assert [t["content"] for t in recent] == ["hi brother", "Hey there!"]
+
+        import time
+        now = time.time()
+        await db.record_model_usage_rows("gemini-3.5-flash-lite", now, "2026-12-10", 120)
+        await db.record_model_usage_rows("gemini-3.6-flash", now, "2026-12-10", 250)
+        snap = await db.get_models_usage_snapshot(now - 60.0, "2026-12-10")
+        assert snap["gemini-3.5-flash-lite"] == (1, 120, 1)
+        assert snap["gemini-3.6-flash"] == (1, 250, 1)
+
+        await db.prune_processed_updates(older_than_sec=-1.0)
+        assert await db.try_claim_update_id(10001) is True
     finally:
         await db.close()
 

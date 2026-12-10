@@ -65,6 +65,11 @@ async def resolve_bot_identity(bot: Bot, deps: BotDeps) -> tuple[int, str]:
     return deps.bot_id, deps.bot_username
 
 
+async def _send_typing_once(bot: Bot, chat_id: int) -> None:
+    with contextlib.suppress(Exception):
+        await bot.send_chat_action(chat_id=chat_id, action=ChatAction.TYPING)
+
+
 async def _typing_loop(bot: Bot, chat_id: int, stop_event: asyncio.Event) -> None:
     while not stop_event.is_set():
         try:
@@ -246,13 +251,23 @@ async def process_ai_request(
     media: ExtractedMedia | None = None,
     extra_context: str = "",
     allow_cache: bool = True,
+    user_row: dict[str, Any] | None = None,
+    chat_row: dict[str, Any] | None = None,
 ) -> None:
     """End-to-end pipeline: moderation, fair-use, escalation, routing, streaming, memory."""
-    blocked, paused, user_row = await asyncio.gather(
-        deps.db.is_user_blocked(user_id),
-        deps.db.is_chat_paused(chat_id),
-        deps.db.get_user(user_id),
-    )
+    if user_row is not None and chat_row is not None:
+        blocked = bool(user_row.get("is_blocked", 0))
+        paused = bool(chat_row.get("is_paused", 0))
+        known_summary: str | None = str(chat_row.get("summary") or "")
+    else:
+        blocked, paused, fetched_user = await asyncio.gather(
+            deps.db.is_user_blocked(user_id),
+            deps.db.is_chat_paused(chat_id),
+            deps.db.get_user(user_id),
+        )
+        user_row = fetched_user
+        known_summary = None
+
     if blocked:
         return
     if paused and user_id != deps.config.secrets.owner_telegram_id:
@@ -276,10 +291,22 @@ async def process_ai_request(
             )
             return
 
-    # Fair-use limit check + chat memory snapshot in parallel
-    fu, (summary, history_contents) = await asyncio.gather(
+    cache_eligible = allow_cache and media is None and not extra_context
+
+    async def _no_cache() -> tuple[str, str] | None:
+        return None
+
+    # Run fair-use, memory snapshot, routing, and optional cache lookup in ONE parallel step
+    fu, (summary, history_contents), plan, cached = await asyncio.gather(
         deps.quota.check_user_fair_use(user_id),
-        deps.memory.get_context(chat_id),
+        deps.memory.get_context(chat_id, known_summary=known_summary),
+        deps.router.route(
+            text=prompt_text,
+            mode=mode,
+            media_kind=media.media_kind if media else None,
+            has_document=bool(media and media.media_kind == "document"),
+        ),
+        deps.router.get_cached(prompt=prompt_text, mode=mode) if cache_eligible else _no_cache(),
     )
     if not fu.allowed:
         await message.reply(
@@ -287,14 +314,6 @@ async def process_ai_request(
             "Please try again later."
         )
         return
-
-    # Route request
-    plan = await deps.router.route(
-        text=prompt_text,
-        mode=mode,
-        media_kind=media.media_kind if media else None,
-        has_document=bool(media and media.media_kind == "document"),
-    )
 
     if plan.is_image_gen:
         if not deps.config.features.image_generation.enabled or not plan.candidates:
@@ -305,34 +324,33 @@ async def process_ai_request(
         await message.reply(deps.config.zero_cost.limit_reached_message)
         return
 
-    # Check short-TTL prompt cache (only for stateless text-only prompts)
-    if allow_cache and media is None and not extra_context and not history_contents:
-        cached = await deps.router.get_cached(prompt=prompt_text, mode=mode)
-        if cached is not None:
-            _cached_model, cached_text = cached
-            await deps.quota.record_user_usage(user_id)
-            await send_formatted_response(
-                bot=bot,
-                chat_id=chat_id,
-                deps=deps,
-                raw_markdown=cached_text,
-                reply_to_message_id=message.message_id if chat_type != "private" else None,
-            )
-            await deps.memory.record_exchange(
+    # Use short-TTL prompt cache only for stateless text-only prompts
+    if cached is not None and not history_contents:
+        _cached_model, cached_text = cached
+        await send_formatted_response(
+            bot=bot,
+            chat_id=chat_id,
+            deps=deps,
+            raw_markdown=cached_text,
+            reply_to_message_id=message.message_id if chat_type != "private" else None,
+        )
+        await asyncio.gather(
+            deps.quota.record_user_usage(user_id),
+            deps.memory.record_exchange(
                 chat_id=chat_id,
                 user_id=user_id,
                 user_text=prompt_text,
                 model_text=cached_text,
-            )
-            return
+                known_turn_count=0,
+            ),
+        )
+        return
 
-    # Download & prepare media if attached
+    # Download & prepare media if attached; fire typing indicator concurrently
     media_payload: PreparedMediaPayload | None = None
     stop_typing = asyncio.Event()
-    typing_task: asyncio.Task[None] | None = None
     if deps.serverless_mode:
-        with contextlib.suppress(Exception):
-            await bot.send_chat_action(chat_id=chat_id, action=ChatAction.TYPING)
+        typing_task: asyncio.Task[None] | None = asyncio.create_task(_send_typing_once(bot, chat_id))
     else:
         typing_task = asyncio.create_task(_typing_loop(bot, chat_id, stop_typing))
     status_msg: Message | None = None
@@ -381,6 +399,7 @@ async def process_ai_request(
         )
 
         # Streaming progressive edits throttled to respect Telegram limits
+        stream_start_ts = time.monotonic()
         last_edit_ts = 0.0
         last_edit_len = 0
         edit_interval = deps.config.bot.stream_edit_interval_sec
@@ -390,12 +409,14 @@ async def process_ai_request(
         async def _on_chunk(accumulated: str) -> None:
             nonlocal status_msg, last_edit_ts, last_edit_len
             now = time.monotonic()
-            clean_preview = redact_secrets(accumulated, secrets)
-            if len(clean_preview) > 3900:
-                clean_preview = clean_preview[:3900] + "\n..."
+            acc_len = len(accumulated)
             if status_msg is None:
-                if len(clean_preview.strip()) < 20:
+                # Skip flashing a cursor message on fast short replies (<60 chars under 1.2s)
+                if acc_len < 60 and ((now - stream_start_ts) < 1.2 or acc_len < 15):
                     return
+                clean_preview = redact_secrets(accumulated, secrets)
+                if len(clean_preview) > 3900:
+                    clean_preview = clean_preview[:3900] + "\n..."
                 try:
                     status_msg = await bot.send_message(
                         chat_id=chat_id,
@@ -409,29 +430,39 @@ async def process_ai_request(
                     pass
                 return
 
-            if (now - last_edit_ts) >= edit_interval and (len(clean_preview) - last_edit_len) >= min_delta:
-                try:
-                    await status_msg.edit_text(
-                        clean_preview + " ▌",
-                        disable_web_page_preview=True,
-                    )
-                    last_edit_ts = now
-                    last_edit_len = len(clean_preview)
-                except TelegramRetryAfter as ra:
-                    last_edit_ts = now + float(ra.retry_after)
-                except Exception:
-                    pass
+            if (now - last_edit_ts) < edit_interval or (acc_len - last_edit_len) < min_delta:
+                return
+
+            clean_preview = redact_secrets(accumulated, secrets)
+            if len(clean_preview) > 3900:
+                clean_preview = clean_preview[:3900] + "\n..."
+            try:
+                await status_msg.edit_text(
+                    clean_preview + " ▌",
+                    disable_web_page_preview=True,
+                )
+                last_edit_ts = now
+                last_edit_len = len(clean_preview)
+            except TelegramRetryAfter as ra:
+                last_edit_ts = now + float(ra.retry_after)
+            except Exception:
+                pass
 
         result = await deps.gemini.generate_with_fallback(
             candidate_models=plan.candidates,
             contents=contents,
             system_prompt=system_prompt,
             on_text_chunk=None if deps.serverless_mode else _on_chunk,
+            prechecked_tokens=plan.checked_tokens,
+            defer_usage_record=True,
+            request_timeout_sec=12.0 if plan.tier == "light" else 25.0,
+            thinking_override="minimal" if plan.tier == "light" else None,
         )
 
+        stop_typing.set()
         reply_text = result.text or "I couldn't generate a response for that. Could you rephrase?"
-        await deps.quota.record_user_usage(user_id)
 
+        # Send reply to Telegram IMMEDIATELY before persisting quota/memory/cache
         await send_formatted_response(
             bot=bot,
             chat_id=chat_id,
@@ -446,20 +477,27 @@ async def process_ai_request(
             if media
             else prompt_text
         )
-        await deps.memory.record_exchange(
-            chat_id=chat_id,
-            user_id=user_id,
-            user_text=turn_user_summary,
-            model_text=reply_text,
-        )
-
-        if allow_cache and media is None and not extra_context and not history_contents:
-            await deps.router.set_cached(
-                prompt=prompt_text,
-                mode=mode,
-                model=result.model,
-                response_text=reply_text,
+        post_tasks: list[Any] = [
+            deps.quota.record_model_usage(result.model, result.total_tokens),
+            deps.quota.record_user_usage(user_id),
+            deps.memory.record_exchange(
+                chat_id=chat_id,
+                user_id=user_id,
+                user_text=turn_user_summary,
+                model_text=reply_text,
+                known_turn_count=len(history_contents),
+            ),
+        ]
+        if cache_eligible and not history_contents:
+            post_tasks.append(
+                deps.router.set_cached(
+                    prompt=prompt_text,
+                    mode=mode,
+                    model=result.model,
+                    response_text=reply_text,
+                )
             )
+        await asyncio.gather(*post_tasks)
 
     except AllModelsExhaustedError:
         err_text = deps.config.zero_cost.limit_reached_message
@@ -483,7 +521,9 @@ async def process_ai_request(
     finally:
         stop_typing.set()
         if typing_task is not None:
-            with contextlib.suppress(Exception):
+            if deps.serverless_mode and not typing_task.done():
+                typing_task.cancel()
+            with contextlib.suppress(BaseException):
                 await typing_task
         if media_payload is not None:
             await cleanup_media_payload(deps.gemini, media_payload)
