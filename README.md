@@ -1,6 +1,6 @@
 # CodeCrafters_org's Side Companion — Telegram AI Bot (Python + Gemini Free Tier)
 
-An asynchronous Telegram AI companion powered by **Python 3.11+**, **aiogram 3.x**, and the official **`google-genai` SDK**, engineered from the ground up to operate at **$0 cost** on the Gemini API Free Tier while protecting your API key from leaks and quota exhaustion.
+A Telegram AI companion bot powered by **Python 3.11+**, **aiogram 3.x**, and the official **`google-genai` SDK**, engineered from the ground up to operate at **$0 cost** on the Gemini API Free Tier while protecting your API key from leaks and quota exhaustion.
 
 ---
 
