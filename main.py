@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import hmac
 import logging
 import os
@@ -22,7 +23,7 @@ from bot.db import Database
 from bot.gemini_client import GeminiClient
 from bot.handlers import build_root_router
 from bot.handlers.common import BotDeps
-from bot.main import configure_logging
+from bot.main import configure_logging, register_bot_commands
 from bot.memory import MemoryManager
 from bot.quota import QuotaGuard
 from bot.router import SmartRouter
@@ -40,6 +41,7 @@ class _Runtime:
     bot: Bot
     dp: Dispatcher
     deps: BotDeps
+    webhook_synced: bool = False
 
 
 _RUNTIME: _Runtime | None = None
@@ -115,17 +117,91 @@ async def _get_runtime() -> _Runtime:
         return _RUNTIME
 
 
+def _effective_webhook_secret(config: AppConfig) -> str:
+    """Return explicit WEBHOOK_SECRET, or a deterministic token-derived secret on Vercel."""
+    explicit = config.secrets.webhook_secret.strip()
+    if explicit:
+        return explicit
+    if os.getenv("VERCEL"):
+        return hmac.new(
+            config.secrets.telegram_bot_token.encode("utf-8"),
+            b"codecrafters-telegram-webhook-secret",
+            hashlib.sha256,
+        ).hexdigest()
+    return ""
+
+
+def _resolve_webhook_base_url(request: Request) -> str:
+    """Resolve the public HTTPS base URL for this Vercel deployment."""
+    explicit = os.getenv("WEBHOOK_BASE_URL", "").strip().rstrip("/")
+    if explicit.startswith("https://"):
+        return explicit
+
+    prod_host = (
+        os.getenv("VERCEL_PROJECT_PRODUCTION_URL", "")
+        .strip()
+        .removeprefix("https://")
+        .removeprefix("http://")
+        .strip("/")
+    )
+    if prod_host:
+        return f"https://{prod_host}"
+
+    raw_host = (
+        request.headers.get("x-forwarded-host") or request.headers.get("host") or ""
+    ).split(",")[0].strip()
+    if raw_host and not raw_host.startswith(("localhost", "127.0.0.1", "testclient")):
+        proto = (request.headers.get("x-forwarded-proto") or "").lower()
+        if os.getenv("VERCEL") or proto == "https":
+            return f"https://{raw_host}"
+    return ""
+
+
+async def _ensure_webhook_registered(rt: _Runtime, request: Request) -> tuple[str, str]:
+    """Ensure Telegram points to this Vercel deployment's /api/webhook once per runtime."""
+    base_url = _resolve_webhook_base_url(request)
+    if not base_url:
+        return "missing_base_url", ""
+
+    target_url = f"{base_url}/api/webhook"
+    if rt.webhook_synced:
+        return "ok", target_url
+
+    try:
+        secret = _effective_webhook_secret(rt.config)
+        await rt.bot.set_webhook(
+            url=target_url,
+            secret_token=secret or None,
+            allowed_updates=["message", "channel_post", "callback_query"],
+            drop_pending_updates=False,
+        )
+        await register_bot_commands(rt.bot)
+        rt.webhook_synced = True
+        return "configured", target_url
+    except Exception as exc:
+        safe_msg = redact_secrets(str(exc), rt.config.secrets.secret_values())
+        logger.warning("Webhook auto-registration check failed: %s", safe_msg)
+        return f"error: {type(exc).__name__}", target_url
+
+
 @app.get("/")
 @app.get("/api/health")
-async def health_check() -> dict[str, str]:
-    """Liveness & Supabase keep-alive endpoint (pings Postgres/SQLite)."""
+async def health_check(request: Request) -> dict[str, str]:
+    """Liveness, Telegram webhook verification, & Supabase keep-alive endpoint."""
     try:
         rt = await _get_runtime()
         ok = await rt.db.ping()
-        return {
+        resp: dict[str, str] = {
             "status": "ok" if ok else "degraded",
             "db": "postgres" if rt.db.is_postgres else "sqlite",
         }
+        if os.getenv("VERCEL"):
+            wh_status, wh_url = await _ensure_webhook_registered(rt, request)
+            if wh_status:
+                resp["webhook"] = wh_status
+            if wh_url:
+                resp["webhook_url"] = wh_url
+        return resp
     except Exception as exc:
         raw_secrets = [
             v
@@ -153,17 +229,12 @@ async def telegram_webhook(
 ) -> dict[str, object]:
     """Receive Telegram webhook updates, verify secret token, deduplicate, and dispatch."""
     rt = await _get_runtime()
-    expected_secret = rt.config.secrets.webhook_secret
+    expected_secret = _effective_webhook_secret(rt.config)
     if expected_secret:
         if not x_telegram_bot_api_secret_token or not hmac.compare_digest(
             x_telegram_bot_api_secret_token, expected_secret
         ):
             raise HTTPException(status_code=403, detail="Invalid webhook secret")
-    elif os.getenv("VERCEL"):
-        raise HTTPException(
-            status_code=500,
-            detail="WEBHOOK_SECRET must be configured in Vercel environment variables",
-        )
 
     payload = await request.json()
     update = Update.model_validate(payload, context={"bot": rt.bot})

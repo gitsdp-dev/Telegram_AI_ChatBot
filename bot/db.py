@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import ipaddress
 import logging
 import os
+import re
 import time
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
+from urllib.parse import parse_qsl, quote, urlencode, urlparse, urlunparse
 
 import aiosqlite
 
@@ -199,33 +201,129 @@ _RLS_TABLES = (
 )
 
 
+_POOLER_STRIP_PARAMS = frozenset({"pgbouncer", "connection_limit", "pool_timeout"})
+_VALID_PG_SSLMODES = frozenset({"disable", "allow", "prefer", "require", "verify-ca", "verify-full"})
+_HEX_ESCAPE_RE = re.compile(r"%[0-9A-Fa-f]{2}|[\s\S]")
+_USERINFO_SAFE = frozenset(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~!$&'()*+,;="
+)
+_HOSTPORT_TAIL_RE = re.compile(
+    r"^(?P<host>\[[^\]]+\]|[^/@?#:]+)(?P<port>:\d+)?(?P<tail>$|[/?#].*)$"
+)
+
+
+def _strip_outer_quotes(value: str) -> str:
+    s = value.strip()
+    if len(s) >= 2 and s[0] == s[-1] and s[0] in ('"', "'"):
+        s = s[1:-1].strip()
+    return s
+
+
+def _encode_userinfo_part(part: str) -> str:
+    out: list[str] = []
+    for match in _HEX_ESCAPE_RE.finditer(part):
+        tok = match.group(0)
+        if len(tok) == 3 or tok in _USERINFO_SAFE:
+            out.append(tok)
+        else:
+            out.append(quote(tok, safe=""))
+    return "".join(out)
+
+
+def _unwrap_non_ip_brackets(host: str, port: str) -> tuple[str, str]:
+    if not (host.startswith("[") and host.endswith("]")):
+        return host, port
+    inner = host[1:-1].strip()
+    try:
+        ipaddress.IPv6Address(inner)
+        return f"[{inner}]", port
+    except ValueError:
+        pass
+    if re.match(r"^v[0-9A-Fa-f]+\..+$", inner):
+        return host, port
+    if ":" in inner and not port:
+        h_part, _, p_part = inner.rpartition(":")
+        if h_part and p_part.isdigit():
+            return h_part, f":{p_part}"
+    return inner, port
+
+
+def _normalize_pg_url(raw_url: str) -> str:
+    """Normalize Postgres DSNs: strip outer quotes, unwrap non-IP host brackets, encode userinfo."""
+    cleaned = _strip_outer_quotes(raw_url)
+    if "://" not in cleaned:
+        return cleaned
+    scheme, rest = cleaned.split("://", 1)
+    scheme_lower = scheme.lower()
+    if scheme_lower not in {"postgres", "postgresql"}:
+        return cleaned
+
+    best_split: tuple[str, str, str, str] | None = None
+    at_indices = [i for i, ch in enumerate(rest) if ch == "@"]
+    if at_indices:
+        for idx in at_indices:
+            m = _HOSTPORT_TAIL_RE.match(rest[idx + 1 :])
+            if not m:
+                continue
+            candidate = (
+                rest[:idx],
+                m.group("host"),
+                m.group("port") or "",
+                m.group("tail") or "",
+            )
+            if candidate[3].startswith("/"):
+                best_split = candidate
+                break
+            if best_split is None:
+                best_split = candidate
+    else:
+        m = _HOSTPORT_TAIL_RE.match(rest)
+        if m:
+            best_split = ("", m.group("host"), m.group("port") or "", m.group("tail") or "")
+
+    if best_split is None:
+        return f"{scheme_lower}://{rest}"
+
+    userinfo, host, port, tail = best_split
+    host, port = _unwrap_non_ip_brackets(host, port)
+    if userinfo:
+        user, sep, password = userinfo.partition(":")
+        safe_user = _encode_userinfo_part(user)
+        safe_userinfo = f"{safe_user}:{_encode_userinfo_part(password)}" if sep else safe_user
+        authority = f"{safe_userinfo}@{host}{port}"
+    else:
+        authority = f"{host}{port}"
+    return f"{scheme_lower}://{authority}{tail}"
+
+
 class Database:
     """Async database wrapper supporting SQLite (aiosqlite) and Supabase Postgres (asyncpg)."""
 
     def __init__(self, db_path: str | Path = "data/bot.db", database_url: str = "") -> None:
         self.db_path = Path(db_path)
-        self.database_url = database_url.strip()
-        self.is_postgres = self.database_url.startswith(("postgres://", "postgresql://"))
+        self.database_url = _strip_outer_quotes(database_url)
+        self.is_postgres = self.database_url.lower().startswith(("postgres://", "postgresql://"))
         self._conn: aiosqlite.Connection | None = None
         self._pool: Any = None
 
     @staticmethod
-    def _prepare_pg_dsn_and_ssl(raw_url: str) -> tuple[str, str | None]:
-        """Strip unsupported pooler params (e.g. pgbouncer) and enforce SSL for Supabase."""
-        parsed = urlparse(raw_url)
+    def _prepare_pg_dsn_and_ssl(raw_url: str) -> tuple[str, str]:
+        """Normalize DSN, strip unsupported pooler params (e.g. pgbouncer), and enforce SSL."""
+        normalized = _normalize_pg_url(raw_url)
+        parsed = urlparse(normalized)
         query_items = parse_qsl(parsed.query, keep_blank_values=True)
-        ssl_mode = None
+        ssl_mode: str | None = None
         filtered: list[tuple[str, str]] = []
         for k, v in query_items:
             kl = k.lower()
-            if kl == "pgbouncer":
+            if kl in _POOLER_STRIP_PARAMS:
                 continue
             if kl == "sslmode":
                 ssl_mode = v.lower()
                 continue
             filtered.append((k, v))
         clean_dsn = urlunparse(parsed._replace(query=urlencode(filtered)))
-        ssl_arg: str | None = None if ssl_mode == "disable" else "require"
+        ssl_arg = ssl_mode if ssl_mode in _VALID_PG_SSLMODES else "require"
         return clean_dsn, ssl_arg
 
     async def connect(self) -> None:
@@ -241,16 +339,23 @@ class Database:
                 max_size=3,
                 timeout=8.0,
                 command_timeout=15,
+                max_inactive_connection_lifetime=60.0,
                 statement_cache_size=0,
             )
             async with self._pool.acquire() as conn:
-                for stmt in POSTGRES_SCHEMA_STATEMENTS:
-                    await conn.execute(stmt)
-                for tbl in _RLS_TABLES:
-                    try:
-                        await conn.execute(f"ALTER TABLE {tbl} ENABLE ROW LEVEL SECURITY")
-                    except Exception:
-                        pass
+                existing_count = await conn.fetchval(
+                    "SELECT COUNT(*) FROM information_schema.tables "
+                    "WHERE table_schema = 'public' AND table_name = ANY($1::text[])",
+                    list(_RLS_TABLES),
+                )
+                if int(existing_count or 0) < len(_RLS_TABLES):
+                    for stmt in POSTGRES_SCHEMA_STATEMENTS:
+                        await conn.execute(stmt)
+                    for tbl in _RLS_TABLES:
+                        try:
+                            await conn.execute(f"ALTER TABLE {tbl} ENABLE ROW LEVEL SECURITY")
+                        except Exception:
+                            pass
             return
 
         if os.getenv("VERCEL"):

@@ -23,6 +23,104 @@ def test_postgres_placeholder_conversion() -> None:
     assert ssl_arg == "require"
 
 
+def test_postgres_dsn_bracketed_host_and_special_password() -> None:
+    # Unwrap accidental brackets around hostname (the exact Vercel/Supabase ValueError cause)
+    dsn, ssl_arg = Database._prepare_pg_dsn_and_ssl(
+        '"postgresql://postgres.ref:my@pass[1]#x@[aws-1-ap-south-1.pooler.supabase.com]:6543/postgres?pgbouncer=true&connection_limit=1"'
+    )
+    assert dsn == (
+        "postgresql://postgres.ref:my%40pass%5B1%5D%23x@aws-1-ap-south-1.pooler.supabase.com:6543/postgres"
+    )
+    assert ssl_arg == "require"
+
+    # Preserve valid IPv6 literal brackets and already percent-encoded password chars
+    ipv6_dsn, ipv6_ssl = Database._prepare_pg_dsn_and_ssl(
+        "postgres://user:p%40ss@[2001:db8::1]:5432/app?sslmode=disable"
+    )
+    assert ipv6_dsn == "postgres://user:p%40ss@[2001:db8::1]:5432/app"
+    assert ipv6_ssl == "disable"
+
+    # Quoted DATABASE_URL is recognized as Postgres
+    db_quoted = Database(database_url="'postgresql://u:p@aws-1-ap-south-1.pooler.supabase.com:6543/postgres'")
+    assert db_quoted.is_postgres is True
+
+
+def test_vercel_health_auto_registers_webhook(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("VERCEL", "1")
+    monkeypatch.setenv("VERCEL_PROJECT_PRODUCTION_URL", "official-tbot-1st.vercel.app")
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123456:TESTTOKEN_ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+    monkeypatch.setenv("GEMINI_API_KEY", "AIzaTestFakeKey1234567890abcdefghij")
+    monkeypatch.setenv("OWNER_TELEGRAM_ID", "999")
+    monkeypatch.setenv("DATABASE_PATH", str(tmp_path / "vercel_test.db"))
+    monkeypatch.setenv("DATABASE_URL", "")
+    monkeypatch.setenv("WEBHOOK_SECRET", "")
+    monkeypatch.setenv("BOT_USERNAME", "gitlegendsdp_bot")
+
+    # Allow SQLite fallback in unit test without touching real Postgres
+    import os
+    from types import SimpleNamespace
+
+    orig_getenv = os.getenv
+    monkeypatch.setattr(
+        "bot.db.os",
+        SimpleNamespace(getenv=lambda k, default=None: "" if k == "VERCEL" else orig_getenv(k, default)),
+    )
+
+    from aiogram import Bot
+
+    recorded: dict[str, object] = {}
+
+    async def fake_set_webhook(self: Bot, *, url: str, secret_token: str | None = None, **kwargs: object) -> bool:
+        recorded["url"] = url
+        recorded["secret_token"] = secret_token
+        recorded["allowed_updates"] = kwargs.get("allowed_updates")
+        return True
+
+    async def fake_set_my_commands(self: Bot, *_args: object, **_kwargs: object) -> bool:
+        recorded["commands_synced"] = True
+        return True
+
+    monkeypatch.setattr(Bot, "set_webhook", fake_set_webhook)
+    monkeypatch.setattr(Bot, "set_my_commands", fake_set_my_commands)
+
+    webhook_main._RUNTIME = None
+    with TestClient(webhook_main.app) as client:
+        r_health = client.get("/api/health")
+        assert r_health.status_code == 200
+        body = r_health.json()
+        assert body["status"] == "ok"
+        assert body["webhook"] == "configured"
+        assert body["webhook_url"] == "https://official-tbot-1st.vercel.app/api/webhook"
+        assert recorded["url"] == "https://official-tbot-1st.vercel.app/api/webhook"
+        assert isinstance(recorded["secret_token"], str) and len(recorded["secret_token"]) == 64
+        assert recorded["commands_synced"] is True
+
+        # Derived deterministic secret protects /api/webhook on Vercel even when WEBHOOK_SECRET is unset
+        r_forbidden = client.post("/api/webhook", json={"update_id": 1})
+        assert r_forbidden.status_code == 403
+
+        r_ok = client.post(
+            "/api/webhook",
+            json={
+                "update_id": 77701,
+                "message": {
+                    "message_id": 1,
+                    "date": 1700000000,
+                    "chat": {"id": 999, "type": "private"},
+                    "from": {"id": 999, "is_bot": False, "first_name": "Owner"},
+                    "text": "",
+                },
+            },
+            headers={"X-Telegram-Bot-Api-Secret-Token": str(recorded["secret_token"])},
+        )
+        assert r_ok.status_code == 200
+        assert r_ok.json() == {"ok": True}
+
+    webhook_main._RUNTIME = None
+
+
 @pytest.mark.asyncio
 async def test_update_id_deduplication_and_ping(tmp_path: Path) -> None:
     db = Database(db_path=tmp_path / "dedup.db")
