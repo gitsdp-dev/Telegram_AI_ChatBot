@@ -44,6 +44,22 @@ def test_postgres_dsn_bracketed_host_and_special_password() -> None:
     db_quoted = Database(database_url="'postgresql://u:p@aws-1-ap-south-1.pooler.supabase.com:6543/postgres'")
     assert db_quoted.is_postgres is True
 
+    # Bracketed password fallback strips outer [ ]
+    dsn_b, _ = Database._prepare_pg_dsn_and_ssl(
+        "postgresql://postgres.ref:[MyRealPass]@aws-1-ap-south-1.pooler.supabase.com:6543/postgres"
+    )
+    unwrapped = Database._strip_bracketed_password_in_dsn(dsn_b)
+    assert unwrapped == "postgresql://postgres.ref:MyRealPass@aws-1-ap-south-1.pooler.supabase.com:6543/postgres"
+
+
+@pytest.mark.asyncio
+async def test_postgres_placeholder_password_rejected() -> None:
+    db = Database(
+        database_url="postgresql://postgres.ref:[YOUR-PASSWORD]@aws-1-ap-south-1.pooler.supabase.com:6543/postgres"
+    )
+    with pytest.raises(RuntimeError, match="YOUR-PASSWORD"):
+        await db.connect()
+
 
 def test_vercel_health_auto_registers_webhook(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch

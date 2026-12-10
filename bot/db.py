@@ -326,23 +326,22 @@ class Database:
         ssl_arg = ssl_mode if ssl_mode in _VALID_PG_SSLMODES else "require"
         return clean_dsn, ssl_arg
 
-    async def connect(self) -> None:
-        if self.is_postgres:
-            import asyncpg
+    async def _connect_pg_pool(self, dsn: str, ssl_arg: str) -> Any:
+        import asyncpg
 
-            dsn, ssl_arg = self._prepare_pg_dsn_and_ssl(self.database_url)
-            # statement_cache_size=0 is required for Supabase Transaction Pooler (Supavisor/PgBouncer)
-            self._pool = await asyncpg.create_pool(
-                dsn=dsn,
-                ssl=ssl_arg,
-                min_size=0,
-                max_size=3,
-                timeout=8.0,
-                command_timeout=15,
-                max_inactive_connection_lifetime=60.0,
-                statement_cache_size=0,
-            )
-            async with self._pool.acquire() as conn:
+        # statement_cache_size=0 is required for Supabase Transaction Pooler (Supavisor/PgBouncer)
+        pool = await asyncpg.create_pool(
+            dsn=dsn,
+            ssl=ssl_arg,
+            min_size=0,
+            max_size=3,
+            timeout=8.0,
+            command_timeout=15,
+            max_inactive_connection_lifetime=60.0,
+            statement_cache_size=0,
+        )
+        try:
+            async with pool.acquire() as conn:
                 existing_count = await conn.fetchval(
                     "SELECT COUNT(*) FROM information_schema.tables "
                     "WHERE table_schema = 'public' AND table_name = ANY($1::text[])",
@@ -356,6 +355,61 @@ class Database:
                             await conn.execute(f"ALTER TABLE {tbl} ENABLE ROW LEVEL SECURITY")
                         except Exception:
                             pass
+            return pool
+        except Exception:
+            await pool.close()
+            raise
+
+    @staticmethod
+    def _strip_bracketed_password_in_dsn(dsn: str) -> str | None:
+        """If DSN password is wrapped in literal [...], return a DSN with outer brackets removed."""
+        parsed = urlparse(dsn)
+        if not parsed.password:
+            return None
+        from urllib.parse import unquote
+
+        decoded_pw = unquote(parsed.password)
+        if not (decoded_pw.startswith("[") and decoded_pw.endswith("]") and len(decoded_pw) > 2):
+            return None
+        unwrapped_pw = decoded_pw[1:-1]
+        user_part = parsed.username or ""
+        host_part = parsed.hostname or ""
+        if ":" in host_part and not host_part.startswith("["):
+            host_part = f"[{host_part}]"
+        port_part = f":{parsed.port}" if parsed.port else ""
+        safe_pw = _encode_userinfo_part(unwrapped_pw)
+        new_netloc = f"{_encode_userinfo_part(user_part)}:{safe_pw}@{host_part}{port_part}"
+        return urlunparse(parsed._replace(netloc=new_netloc))
+
+    async def connect(self) -> None:
+        if self.is_postgres:
+            import asyncpg
+            from urllib.parse import unquote
+
+            dsn, ssl_arg = self._prepare_pg_dsn_and_ssl(self.database_url)
+            parsed = urlparse(dsn)
+            if parsed.password and unquote(parsed.password).strip().upper() in {
+                "[YOUR-PASSWORD]",
+                "YOUR-PASSWORD",
+                "[PASSWORD]",
+            }:
+                raise RuntimeError(
+                    "DATABASE_URL still has the [YOUR-PASSWORD] placeholder — replace it with your real Supabase database password."
+                )
+            try:
+                self._pool = await self._connect_pg_pool(dsn, ssl_arg)
+            except asyncpg.InvalidPasswordError as exc:
+                unwrapped_dsn = self._strip_bracketed_password_in_dsn(dsn)
+                if unwrapped_dsn is not None:
+                    try:
+                        self._pool = await self._connect_pg_pool(unwrapped_dsn, ssl_arg)
+                        return
+                    except asyncpg.InvalidPasswordError:
+                        pass
+                raise asyncpg.InvalidPasswordError(
+                    f"{exc} — check that DATABASE_URL uses your actual Supabase database password "
+                    "(without [ ] brackets, and URL-encoded if it has special characters)"
+                ) from exc
             return
 
         if os.getenv("VERCEL"):
