@@ -7,7 +7,13 @@ from aiogram import Bot, F, Router
 from aiogram.enums import ParseMode
 from aiogram.types import CallbackQuery
 
-from bot.handlers.commands import VALID_MODES
+from bot.handlers.commands import (
+    VALID_MODES,
+    build_help_keyboard,
+    build_help_text,
+    build_mode_keyboard,
+    build_usage_text,
+)
 from bot.handlers.common import BotDeps, process_ai_request
 from bot.media import ExtractedMedia
 
@@ -36,12 +42,78 @@ async def cb_set_mode(callback: CallbackQuery, deps: BotDeps) -> None:
         default_mode=deps.config.bot.default_mode,
     )
     await deps.db.set_user_mode(callback.from_user.id, mode)
-    await callback.answer(f"Mode set to {mode}")
+    await callback.answer(f"Style set to {mode.title()}")
     if callback.message:
-        await callback.message.edit_text(
-            f"Mode updated to <b>{html.escape(mode)}</b>.",
+        try:
+            await callback.message.edit_text(
+                f"Current style: <b>{html.escape(mode.title())}</b>\nChoose a reply style:",
+                parse_mode=ParseMode.HTML,
+                reply_markup=build_mode_keyboard(mode),
+            )
+        except Exception:
+            pass
+
+
+@router.callback_query(F.data.startswith("ui:"))
+async def cb_ui_action(callback: CallbackQuery, bot: Bot, deps: BotDeps) -> None:
+    if not callback.from_user or not callback.message:
+        return
+    action = (callback.data or "").split(":", 1)[1]
+    user_id = callback.from_user.id
+    if await deps.db.is_user_blocked(user_id):
+        return
+
+    if action == "help":
+        await callback.answer()
+        await callback.message.answer(
+            build_help_text(deps),
             parse_mode=ParseMode.HTML,
+            reply_markup=build_help_keyboard(),
         )
+        return
+
+    if action == "mode":
+        await callback.answer()
+        user = await deps.db.upsert_user(
+            user_id=user_id,
+            username=callback.from_user.username,
+            first_name=callback.from_user.first_name,
+            default_mode=deps.config.bot.default_mode,
+        )
+        cur_mode = str(user.get("mode") or deps.config.bot.default_mode)
+        await callback.message.answer(
+            f"Current style: <b>{html.escape(cur_mode.title())}</b>\nChoose a reply style:",
+            parse_mode=ParseMode.HTML,
+            reply_markup=build_mode_keyboard(cur_mode),
+        )
+        return
+
+    if action == "usage":
+        await callback.answer()
+        text = await build_usage_text(deps, user_id)
+        await callback.message.answer(text, parse_mode=ParseMode.HTML)
+        return
+
+    if action == "reset":
+        await deps.db.clear_chat_memory(callback.message.chat.id)
+        await callback.answer("Memory cleared!")
+        await callback.message.answer("Conversation memory cleared for this chat. Fresh start!")
+        return
+
+    if action == "try_demo":
+        await callback.answer("Generating a quick demo...")
+        await process_ai_request(
+            bot=bot,
+            deps=deps,
+            message=callback.message,
+            user_id=user_id,
+            chat_id=callback.message.chat.id,
+            chat_type=callback.message.chat.type,
+            prompt_text="Give me 3 fascinating, bite-sized science or tech facts in 3 short bullet points.",
+        )
+        return
+
+    await callback.answer()
 
 
 @router.callback_query(F.data.startswith("media_act:"))

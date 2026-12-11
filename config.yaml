@@ -41,10 +41,10 @@ zero_cost:
   safety_threshold: 0.85
   # Google resets daily Gemini RPD quotas at midnight Pacific Time
   reset_timezone: "America/Los_Angeles"
-  # At most 2 exponential-backoff retries on HTTP 429 before falling back
-  max_429_retries: 2
-  backoff_base_sec: 1.5
-  backoff_max_sec: 8.0
+  # At most 1 quick retry on HTTP 429 before falling back to next free model
+  max_429_retries: 1
+  backoff_base_sec: 0.6
+  backoff_max_sec: 2.0
   limit_reached_message: "I'm at my limit for now, please try again in a bit."
 
 fair_use:
@@ -116,7 +116,7 @@ models:
     supports_audio_video: true
     supports_system_instruction: true
     supports_thinking: true
-    thinking_level: "low"
+    thinking_level: "minimal"
 
   gemini-3.8-flash:
     free_tier: true

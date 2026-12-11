@@ -65,21 +65,104 @@ async def resolve_bot_identity(bot: Bot, deps: BotDeps) -> tuple[int, str]:
     return deps.bot_id, deps.bot_username
 
 
-async def _send_typing_once(bot: Bot, chat_id: int) -> None:
-    with contextlib.suppress(Exception):
-        await bot.send_chat_action(chat_id=chat_id, action=ChatAction.TYPING)
+_LOADING_FRAMES_TEXT = (
+    "✨ <b>Thinking</b> ●○○",
+    "✨ <b>Thinking</b> ○●○",
+    "✨ <b>Thinking</b> ○○●",
+)
+_LOADING_FRAMES_MEDIA = (
+    "✨ <b>Analyzing</b> ●○○",
+    "✨ <b>Analyzing</b> ○●○",
+    "✨ <b>Analyzing</b> ○○●",
+)
 
 
-async def _typing_loop(bot: Bot, chat_id: int, stop_event: asyncio.Event) -> None:
+async def _send_initial_loading(
+    bot: Bot,
+    chat_id: int,
+    *,
+    text: str,
+    reply_to_message_id: int | None,
+) -> Message | None:
+    """Show typing indicator and initial animated loading bubble concurrently."""
+    async def _typing() -> None:
+        with contextlib.suppress(Exception):
+            await bot.send_chat_action(chat_id=chat_id, action=ChatAction.TYPING)
+
+    async def _send_bubble() -> Message | None:
+        try:
+            return await bot.send_message(
+                chat_id=chat_id,
+                text=text,
+                parse_mode=ParseMode.HTML,
+                reply_to_message_id=reply_to_message_id,
+                disable_web_page_preview=True,
+            )
+        except Exception:
+            return None
+
+    _, msg = await asyncio.gather(_typing(), _send_bubble())
+    return msg
+
+
+async def _animate_loading_loop(
+    bot: Bot,
+    chat_id: int,
+    status_msg: Message,
+    frames: tuple[str, ...],
+    stop_event: asyncio.Event,
+) -> None:
+    """Animate loading dots while waiting for the model, avoiding flood limits."""
+    idx = 0
+    last_typing = time.monotonic()
+    interval = 0.85
     while not stop_event.is_set():
         try:
-            await bot.send_chat_action(chat_id=chat_id, action=ChatAction.TYPING)
+            await asyncio.wait_for(stop_event.wait(), timeout=interval)
+            break
+        except asyncio.TimeoutError:
+            pass
+        if stop_event.is_set():
+            break
+
+        idx = (idx + 1) % len(frames)
+        try:
+            await status_msg.edit_text(
+                frames[idx],
+                parse_mode=ParseMode.HTML,
+                disable_web_page_preview=True,
+            )
+        except TelegramRetryAfter as ra:
+            # Respect Telegram flood wait cleanly
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=float(ra.retry_after) + 0.2)
+                break
+            except asyncio.TimeoutError:
+                pass
+        except TelegramBadRequest:
+            break
+        except Exception:
+            break
+
+        now = time.monotonic()
+        if (now - last_typing) >= 4.0 and not stop_event.is_set():
+            last_typing = now
+            with contextlib.suppress(Exception):
+                await bot.send_chat_action(chat_id=chat_id, action=ChatAction.TYPING)
+
+
+async def _reply_or_edit_status(
+    message: Message,
+    status_msg: Message | None,
+    text: str,
+) -> None:
+    if status_msg is not None:
+        try:
+            await status_msg.edit_text(text, disable_web_page_preview=True)
+            return
         except Exception:
             pass
-        try:
-            await asyncio.wait_for(stop_event.wait(), timeout=4.2)
-        except asyncio.TimeoutError:
-            continue
+    await message.reply(text)
 
 
 async def safe_send_html(
@@ -253,6 +336,7 @@ async def process_ai_request(
     allow_cache: bool = True,
     user_row: dict[str, Any] | None = None,
     chat_row: dict[str, Any] | None = None,
+    mode_override: str | None = None,
 ) -> None:
     """End-to-end pipeline: moderation, fair-use, escalation, routing, streaming, memory."""
     if user_row is not None and chat_row is not None:
@@ -273,7 +357,7 @@ async def process_ai_request(
     if paused and user_id != deps.config.secrets.owner_telegram_id:
         return
 
-    mode = str(user_row["mode"]) if user_row else deps.config.bot.default_mode
+    mode = mode_override or (str(user_row["mode"]) if user_row else deps.config.bot.default_mode)
 
     # Owner escalation check (never agree to payments/meetings/personal disclosures)
     if user_id != deps.config.secrets.owner_telegram_id:
@@ -291,13 +375,15 @@ async def process_ai_request(
             )
             return
 
-    cache_eligible = allow_cache and media is None and not extra_context
+    cache_eligible = allow_cache and media is None and not extra_context and mode_override is None
+    reply_target_id = message.message_id if chat_type != "private" else None
+    loading_frames = _LOADING_FRAMES_MEDIA if media is not None else _LOADING_FRAMES_TEXT
 
     async def _no_cache() -> tuple[str, str] | None:
         return None
 
-    # Run fair-use, memory snapshot, routing, and optional cache lookup in ONE parallel step
-    fu, (summary, history_contents), plan, cached = await asyncio.gather(
+    # Show animated loading bubble IMMEDIATELY in parallel with DB/router lookups
+    fu, (summary, history_contents), plan, cached, status_msg = await asyncio.gather(
         deps.quota.check_user_fair_use(user_id),
         deps.memory.get_context(chat_id, known_summary=known_summary),
         deps.router.route(
@@ -307,21 +393,37 @@ async def process_ai_request(
             has_document=bool(media and media.media_kind == "document"),
         ),
         deps.router.get_cached(prompt=prompt_text, mode=mode) if cache_eligible else _no_cache(),
+        _send_initial_loading(
+            bot,
+            chat_id,
+            text=loading_frames[0],
+            reply_to_message_id=reply_target_id,
+        ),
     )
     if not fu.allowed:
-        await message.reply(
+        await _reply_or_edit_status(
+            message,
+            status_msg,
             f"You've reached your fair-use limit ({fu.reason}) so everyone can share the free tier. "
-            "Please try again later."
+            "Please try again later.",
         )
         return
 
     if plan.is_image_gen:
         if not deps.config.features.image_generation.enabled or not plan.candidates:
-            await message.reply(deps.config.features.image_generation.disabled_message)
+            await _reply_or_edit_status(
+                message,
+                status_msg,
+                deps.config.features.image_generation.disabled_message,
+            )
             return
 
     if not plan.candidates:
-        await message.reply(deps.config.zero_cost.limit_reached_message)
+        await _reply_or_edit_status(
+            message,
+            status_msg,
+            deps.config.zero_cost.limit_reached_message,
+        )
         return
 
     # Use short-TTL prompt cache only for stateless text-only prompts
@@ -332,7 +434,8 @@ async def process_ai_request(
             chat_id=chat_id,
             deps=deps,
             raw_markdown=cached_text,
-            reply_to_message_id=message.message_id if chat_type != "private" else None,
+            status_message=status_msg,
+            reply_to_message_id=reply_target_id,
         )
         await asyncio.gather(
             deps.quota.record_user_usage(user_id),
@@ -346,14 +449,27 @@ async def process_ai_request(
         )
         return
 
-    # Download & prepare media if attached; fire typing indicator concurrently
+    # Animate the loading bubble while downloading media & generating AI response
     media_payload: PreparedMediaPayload | None = None
-    stop_typing = asyncio.Event()
-    if deps.serverless_mode:
-        typing_task: asyncio.Task[None] | None = asyncio.create_task(_send_typing_once(bot, chat_id))
-    else:
-        typing_task = asyncio.create_task(_typing_loop(bot, chat_id, stop_typing))
-    status_msg: Message | None = None
+    stop_anim = asyncio.Event()
+    anim_task: asyncio.Task[None] | None = (
+        asyncio.create_task(_animate_loading_loop(bot, chat_id, status_msg, loading_frames, stop_anim))
+        if status_msg is not None
+        else None
+    )
+    anim_stopped = anim_task is None
+
+    async def _stop_loading_anim() -> None:
+        nonlocal anim_stopped
+        if anim_stopped:
+            return
+        anim_stopped = True
+        stop_anim.set()
+        if anim_task is not None and not anim_task.done():
+            anim_task.cancel()
+        if anim_task is not None:
+            with contextlib.suppress(BaseException):
+                await anim_task
 
     try:
         if media is not None:
@@ -365,13 +481,16 @@ async def process_ai_request(
                     media=media,
                 )
             except FileTooLargeError as exc:
-                await message.reply(str(exc))
+                await _stop_loading_anim()
+                await _reply_or_edit_status(message, status_msg, str(exc))
                 return
             except UnsafeArchiveError as exc:
-                await message.reply(f"Could not open that ZIP archive safely: {exc}")
+                await _stop_loading_anim()
+                await _reply_or_edit_status(message, status_msg, f"Could not open that ZIP archive safely: {exc}")
                 return
             except ValueError as exc:
-                await message.reply(str(exc))
+                await _stop_loading_anim()
+                await _reply_or_edit_status(message, status_msg, str(exc))
                 return
 
         # Build current user turn parts
@@ -399,29 +518,36 @@ async def process_ai_request(
         )
 
         # Streaming progressive edits throttled to respect Telegram limits
-        stream_start_ts = time.monotonic()
         last_edit_ts = 0.0
         last_edit_len = 0
+        has_stream_preview = False
         edit_interval = deps.config.bot.stream_edit_interval_sec
         min_delta = deps.config.bot.stream_min_delta_chars
         secrets = deps.config.secrets.secret_values()
 
         async def _on_chunk(accumulated: str) -> None:
-            nonlocal status_msg, last_edit_ts, last_edit_len
-            now = time.monotonic()
+            nonlocal status_msg, last_edit_ts, last_edit_len, has_stream_preview
             acc_len = len(accumulated)
-            if status_msg is None:
-                # Skip flashing a cursor message on fast short replies (<60 chars under 1.2s)
-                if acc_len < 60 and ((now - stream_start_ts) < 1.2 or acc_len < 15):
+            if not has_stream_preview:
+                if acc_len < 30:
                     return
-                clean_preview = redact_secrets(accumulated, secrets)
-                if len(clean_preview) > 3900:
-                    clean_preview = clean_preview[:3900] + "\n..."
+                await _stop_loading_anim()
+                has_stream_preview = True
+            else:
+                now = time.monotonic()
+                if (now - last_edit_ts) < edit_interval or (acc_len - last_edit_len) < min_delta:
+                    return
+
+            now = time.monotonic()
+            clean_preview = redact_secrets(accumulated, secrets)
+            if len(clean_preview) > 3900:
+                clean_preview = clean_preview[:3900] + "\n..."
+            if status_msg is None:
                 try:
                     status_msg = await bot.send_message(
                         chat_id=chat_id,
                         text=clean_preview + " ▌",
-                        reply_to_message_id=message.message_id if chat_type != "private" else None,
+                        reply_to_message_id=reply_target_id,
                         disable_web_page_preview=True,
                     )
                     last_edit_ts = now
@@ -430,12 +556,6 @@ async def process_ai_request(
                     pass
                 return
 
-            if (now - last_edit_ts) < edit_interval or (acc_len - last_edit_len) < min_delta:
-                return
-
-            clean_preview = redact_secrets(accumulated, secrets)
-            if len(clean_preview) > 3900:
-                clean_preview = clean_preview[:3900] + "\n..."
             try:
                 await status_msg.edit_text(
                     clean_preview + " ▌",
@@ -459,7 +579,7 @@ async def process_ai_request(
             thinking_override="minimal" if plan.tier == "light" else None,
         )
 
-        stop_typing.set()
+        await _stop_loading_anim()
         reply_text = result.text or "I couldn't generate a response for that. Could you rephrase?"
 
         # Send reply to Telegram IMMEDIATELY before persisting quota/memory/cache
@@ -469,7 +589,7 @@ async def process_ai_request(
             deps=deps,
             raw_markdown=reply_text,
             status_message=status_msg,
-            reply_to_message_id=message.message_id if chat_type != "private" else None,
+            reply_to_message_id=reply_target_id,
         )
 
         turn_user_summary = (
@@ -500,30 +620,21 @@ async def process_ai_request(
         await asyncio.gather(*post_tasks)
 
     except AllModelsExhaustedError:
-        err_text = deps.config.zero_cost.limit_reached_message
-        if status_msg is not None:
-            with contextlib.suppress(Exception):
-                await status_msg.edit_text(err_text)
-        else:
-            await message.reply(err_text)
+        await _stop_loading_anim()
+        await _reply_or_edit_status(message, status_msg, deps.config.zero_cost.limit_reached_message)
     except Exception as exc:
+        await _stop_loading_anim()
         logger.exception(
             "Error processing AI request in chat %s: %s",
             chat_id,
             redact_secrets(str(exc), deps.config.secrets.secret_values()),
         )
-        err_text = "Something went wrong while processing that request. Please try again in a moment."
-        if status_msg is not None:
-            with contextlib.suppress(Exception):
-                await status_msg.edit_text(err_text)
-        else:
-            await message.reply(err_text)
+        await _reply_or_edit_status(
+            message,
+            status_msg,
+            "Something went wrong while processing that request. Please try again in a moment.",
+        )
     finally:
-        stop_typing.set()
-        if typing_task is not None:
-            if deps.serverless_mode and not typing_task.done():
-                typing_task.cancel()
-            with contextlib.suppress(BaseException):
-                await typing_task
+        await _stop_loading_anim()
         if media_payload is not None:
             await cleanup_media_payload(deps.gemini, media_payload)

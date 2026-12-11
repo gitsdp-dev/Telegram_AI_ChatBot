@@ -42,6 +42,7 @@ class _Runtime:
     dp: Dispatcher
     deps: BotDeps
     webhook_synced: bool = False
+    commands_synced: bool = False
 
 
 _RUNTIME: _Runtime | None = None
@@ -177,6 +178,7 @@ async def _ensure_webhook_registered(rt: _Runtime, request: Request) -> tuple[st
         )
         await register_bot_commands(rt.bot)
         rt.webhook_synced = True
+        rt.commands_synced = True
         return "configured", target_url
     except Exception as exc:
         safe_msg = redact_secrets(str(exc), rt.config.secrets.secret_values())
@@ -254,4 +256,7 @@ async def telegram_webhook(
             update.update_id,
             redact_secrets(str(exc), rt.config.secrets.secret_values()),
         )
+    if os.getenv("VERCEL") and not rt.commands_synced:
+        rt.commands_synced = True
+        await register_bot_commands(rt.bot)
     return {"ok": True}

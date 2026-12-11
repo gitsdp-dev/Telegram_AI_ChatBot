@@ -41,12 +41,17 @@ def configure_logging(config: AppConfig) -> None:
 
 async def register_bot_commands(bot: Bot) -> None:
     commands = [
-        BotCommand(command="start", description="Start chatting with Side Companion"),
-        BotCommand(command="help", description="Show features & commands"),
-        BotCommand(command="mode", description="Switch style (concise/detailed/coder/tutor)"),
-        BotCommand(command="reset", description="Clear conversation memory"),
+        BotCommand(command="start", description="Welcome & quick actions"),
+        BotCommand(command="ask", description="Ask anything (works in groups too)"),
+        BotCommand(command="summarize", description="Summarize text or a replied message"),
+        BotCommand(command="explain", description="Explain a topic or code clearly"),
+        BotCommand(command="translate", description="Translate text or a replied message"),
+        BotCommand(command="rewrite", description="Polish grammar, tone, or clarity"),
+        BotCommand(command="code", description="Write, debug, or review code"),
+        BotCommand(command="mode", description="Switch style (Balanced/Concise/Coder/Tutor)"),
+        BotCommand(command="reset", description="Clear chat memory for a fresh start"),
         BotCommand(command="usage", description="Check remaining free-tier quota"),
-        BotCommand(command="imagine", description="Generate image (if available on free tier)"),
+        BotCommand(command="help", description="Show features, tips & commands"),
         BotCommand(command="forgetme", description="Delete all your stored data"),
         BotCommand(command="about", description="About this bot & privacy"),
     ]
