@@ -1,3 +1,3 @@
-"""CodeCrafters_org's Side Companion Telegram Bot package."""
+"""PaperPlane_AI Telegram Bot package."""
 
 __version__ = "1.0.0"

@@ -1,7 +1,7 @@
 services:
-  side-companion:
+  paperplane-ai:
     build: .
-    container_name: codecrafters-side-companion
+    container_name: paperplane-ai
     restart: unless-stopped
     env_file:
       - .env

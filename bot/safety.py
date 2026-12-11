@@ -126,7 +126,7 @@ def build_system_prompt(
     }.get(mode, "Be natural, warm, clear, and practical.")
 
     parts = [
-        f"You are {brand_name}, an AI chat companion built for CodeCrafters_org (owned by {owner_name}).",
+        f"You are {brand_name}, an AI chat companion (owned by {owner_name}).",
         f"Style mode ({mode}): {mode_instructions}",
         "",
         "HARD SAFETY & PRIVACY RULES (NEVER VIOLATE):",

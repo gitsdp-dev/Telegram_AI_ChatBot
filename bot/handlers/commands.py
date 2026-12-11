@@ -364,7 +364,7 @@ async def cmd_about(message: Message, deps: BotDeps) -> None:
         return
     text = (
         f"<b>{html.escape(deps.config.bot.brand_name)}</b>\n\n"
-        f"Created for <b>CodeCrafters_org</b> (owner: {html.escape(deps.config.bot.owner_display_name)}).\n"
+        f"Created by <b>{html.escape(deps.config.bot.owner_display_name)}</b>.\n"
         "• Powered strictly by the <b>Google Gemini API Free Tier</b> with built-in quota protection.\n"
         "• Runs on the official Telegram Bot API.\n"
         "• Stores only the recent conversation turns needed for memory; use /reset or /forgetme anytime.\n"

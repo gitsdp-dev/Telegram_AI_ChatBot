@@ -1,4 +1,4 @@
-"""Vercel FastAPI ASGI webhook & health entrypoint for CodeCrafters_org's Side Companion."""
+"""Vercel FastAPI ASGI webhook & health entrypoint for PaperPlane_AI."""
 
 from __future__ import annotations
 
@@ -30,7 +30,7 @@ from bot.router import SmartRouter
 from bot.safety import redact_secrets
 
 logger = logging.getLogger(__name__)
-app = FastAPI(title="CodeCrafters_org Side Companion", docs_url=None, redoc_url=None)
+app = FastAPI(title="PaperPlane_AI", docs_url=None, redoc_url=None)
 
 
 @dataclass

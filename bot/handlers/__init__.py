@@ -1,4 +1,4 @@
-"""Telegram router aggregation for CodeCrafters_org's Side Companion."""
+"""Telegram router aggregation for PaperPlane_AI."""
 
 from aiogram import Router
 

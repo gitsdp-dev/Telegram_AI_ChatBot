@@ -1,4 +1,4 @@
-# CodeCrafters_org's Side Companion — Telegram AI Bot (Python + Gemini Free Tier)
+# PaperPlane_AI — Telegram AI Bot (Python + Gemini Free Tier)
 
 A Telegram AI companion bot powered by **Python 3.11+**, **aiogram 3.x**, and the official **`google-genai` SDK**, engineered from the ground up to operate at **$0 cost** on the Gemini API Free Tier while protecting your API key from leaks and quota exhaustion.
 
@@ -57,7 +57,7 @@ A Telegram AI companion bot powered by **Python 3.11+**, **aiogram 3.x**, and th
 
 ### 2. Create a Telegram Bot via @BotFather
 1. Open Telegram and message **@BotFather**.
-2. Send `/newbot`, choose a display name (e.g., `CodeCrafters_org's Side Companion`) and a username ending in `bot` (e.g., `CodeCraftersCompanionBot`).
+2. Send `/newbot`, choose a display name (e.g., `PaperPlane_AI`) and a username ending in `bot` (e.g., `CodeCraftersCompanionBot`).
 3. Copy the HTTP API token into `TELEGRAM_BOT_TOKEN` in `.env`.
 4. **Group Privacy setting:**
    - By default, BotFather has **Group Privacy ON** (`/setprivacy` → `Enable`), which means in groups the bot receives `@mentions`, replies to itself, and `/commands` — which matches this bot's design!
@@ -67,7 +67,7 @@ A Telegram AI companion bot powered by **Python 3.11+**, **aiogram 3.x**, and th
 ### 3. Configure & Run Locally
 ```bash
 # 1. Clone / open the project directory
-cd "CodeCrafters_org Telegram Bot"
+cd "PaperPlane_AI Telegram Bot"
 
 # 2. Create a virtual environment (Python 3.11+)
 python -m venv .venv
@@ -143,16 +143,16 @@ docker compose logs -f
 ### Auto-Restart on Linux (`systemd` example)
 ```ini
 [Unit]
-Description=CodeCrafters_org Side Companion Telegram Bot
+Description=PaperPlane_AI Telegram Bot
 After=network-online.target
 
 [Service]
 Type=simple
-WorkingDirectory=/opt/codecrafters-bot
-ExecStart=/opt/codecrafters-bot/.venv/bin/python -m bot.main
+WorkingDirectory=/opt/paperplane-ai
+ExecStart=/opt/paperplane-ai/.venv/bin/python -m bot.main
 Restart=always
 RestartSec=10
-EnvironmentFile=/opt/codecrafters-bot/.env
+EnvironmentFile=/opt/paperplane-ai/.env
 
 [Install]
 WantedBy=multi-user.target

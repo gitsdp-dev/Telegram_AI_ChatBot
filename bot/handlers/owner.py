@@ -102,7 +102,7 @@ async def cmd_pause(message: Message, command: CommandObject, deps: BotDeps) -> 
 async def cmd_share(message: Message, deps: BotDeps) -> None:
     username = deps.bot_username or "your_bot_username"
     bot_link = f"https://t.me/{username}"
-    bio_line = f"AI Companion (@{username}) — ask CodeCrafters_org's Side Companion anything 24/7"
+    bio_line = f"PaperPlane_AI (@{username}) — ask PaperPlane_AI anything 24/7"
     text = (
         "<b>Share Your Bot</b>\n\n"
         f"<b>Direct Link:</b> {html.escape(bot_link)}\n\n"

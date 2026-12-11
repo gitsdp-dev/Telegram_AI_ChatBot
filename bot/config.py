@@ -206,13 +206,13 @@ def load_config(
 
     bot_raw = _require_section(raw, "bot")
     bot_cfg = BotConfig(
-        brand_name=str(bot_raw.get("brand_name", "CodeCrafters_org's Side Companion")),
+        brand_name=str(bot_raw.get("brand_name", "PaperPlane_AI")),
         owner_display_name=str(bot_raw.get("owner_display_name", "Souradipta")),
         intro_message=str(
             bot_raw.get(
                 "intro_message",
-                "Hi, I am CodeCrafters_org's Side Companion and an AI Chat Companion "
-                "which can solve any of your problems. Just ask me your question here.",
+                "Hi, I am PaperPlane_AI, an AI Chat Companion "
+                "that can help solve your problems. Just ask me your question here.",
             )
         ),
         default_mode=str(bot_raw.get("default_mode", "balanced")),
